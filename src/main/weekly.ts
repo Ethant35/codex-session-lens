@@ -3,8 +3,7 @@ import { constants } from 'node:fs';
 import { open, readdir } from 'node:fs/promises';
 import { join, basename, isAbsolute } from 'node:path';
 import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import * as zlib from 'node:zlib';
+import { decodeCompressed, sourcePattern, type Decoded } from './decompress';
 import { StringDecoder } from 'node:string_decoder';
 import type { Usage } from '../shared';
 import type { WeeklyOptions, WeeklyReport, WeeklySession } from '../weekly-types';
@@ -35,30 +34,17 @@ export async function scanWeekly(roots:string[],startDate:string,endDate:string,
   const coverage={files:0,plainFiles:0,compressedFiles:0,duplicateObservations:0,skippedRecords:0,inheritedRecords:0,sessions:0};
   const abort=()=>{if(options.signal?.aborted)throw new Error('Scan cancelled.');};
   const files=new Set<string>();
-  async function walk(root:string,depth=0){abort();if(depth>24){gaps.add('Some directories exceeded the scan depth limit.');return;}try{for(const e of await readdir(root,{withFileTypes:true})){abort();if(e.isSymbolicLink())continue;const p=join(root,e.name);if(e.isDirectory())await walk(p,depth+1);else if(e.isFile()&&/\.jsonl(?:\.zst|\.gz)?$/.test(e.name)){if(files.size>=20000)throw new Error('file limit');files.add(p);}}}catch{abort();gaps.add('A source directory is unavailable or exceeds the file limit.');}}
+  async function walk(root:string,depth=0){abort();if(depth>24){gaps.add('Some directories exceeded the scan depth limit.');return;}try{for(const e of await readdir(root,{withFileTypes:true})){abort();if(e.isSymbolicLink())continue;const p=join(root,e.name);if(e.isDirectory())await walk(p,depth+1);else if(e.isFile()&&sourcePattern.test(e.name)){if(files.size>=20000)throw new Error('file limit');files.add(p);}}}catch{abort();gaps.add('A source directory is unavailable or exceeds the file limit.');}}
   for(const root of roots)await walk(root);
   for(const path of [...files].sort()){
     abort();coverage.files++;const compressed=/\.(zst|gz)$/.test(path);compressed?coverage.compressedFiles++:coverage.plainFiles++;
     let id:string|null=null;let parent:string|null=null;let startOrdinal:number|null=null;let inheritedParent:string|null=null;let conflict=false;
-    let file:any;let child:ReturnType<typeof spawn>|undefined;let stream:any;let childDone:Promise<void>|undefined;
-    const stop=()=>{stream?.destroy();child?.kill('SIGTERM');};
+    let file:any;let stream:any;let decoded:Decoded|undefined;
+    const stop=()=>{decoded?decoded.stop():stream?.destroy();};
     try{
       file=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);const stat=await file.stat();if(!stat.isFile())throw new Error('not regular');
-      const input=file.createReadStream({autoClose:false,highWaterMark:65536});stream=input;
-      if(path.endsWith('.gz'))stream=input.pipe(zlib.createGunzip());
-      if(path.endsWith('.zst')){
-        const native=(zlib as any).createZstdDecompress;
-        if(native)stream=input.pipe(native());
-        else {
-          input.destroy();
-          const binary=process.env.LENS_ZSTD_BINARY||'/opt/homebrew/bin/zstd';
-          child=spawn(binary,['-dc','--no-progress'],{stdio:[file.fd,'pipe','ignore']});
-          childDone=new Promise<void>((resolve,reject)=>{child!.on('error',reject);child!.on('close',code=>code===0?resolve():reject(new Error('compressed source failed')));});
-          // Attach a handler immediately; await the same rejection after stdout drains.
-          void childDone.catch(()=>{});stream=child.stdout;
-        }
-      }
-      if(stream!==input)input.on('error',(error:Error)=>stream?.destroy(error));
+      if(compressed){decoded=decodeCompressed(file,path);stream=decoded.stream;}
+      else stream=file.createReadStream({autoClose:false,highWaterMark:65536});
       options.signal?.addEventListener('abort',stop,{once:true});
       const decoder=new StringDecoder('utf8');let parts:string[]=[];let lineBytes=0;let dropping=false;
       function consume(line:string){
@@ -95,7 +81,7 @@ export async function scanWeekly(roots:string[],startDate:string,endDate:string,
       function frame(text:string,final=false){let offset=0;for(;;){const newline=text.indexOf('\n',offset);const piece=newline<0?text.slice(offset):text.slice(offset,newline);if(!dropping){lineBytes+=Buffer.byteLength(piece);if(lineBytes>8*1024*1024){parts=[];dropping=true;}else parts.push(piece);}if(newline<0){if(final&&(lineBytes||dropping)){if(!dropping)consume(parts.join(''));else{coverage.skippedRecords++;gaps.add('Oversized telemetry records were skipped.');}}break;}if(!dropping)consume(parts.join(''));else{coverage.skippedRecords++;gaps.add('Oversized telemetry records were skipped.');}parts=[];lineBytes=0;dropping=false;offset=newline+1;}}
       for await(const chunk of stream){abort();frame(decoder.write(chunk));await new Promise<void>(r=>setImmediate(r));}
       frame(decoder.end(),true);
-      if(childDone)await childDone;
+      if(decoded)await decoded.done;
       if(!id)gaps.add('A source has no valid session header; no usage was attributed.');
     }catch{abort();gaps.add(compressed?'A compressed source could not be decoded completely. Install zstd for Node versions without native support.':'A telemetry source could not be read completely.');}
     finally{options.signal?.removeEventListener('abort',stop);stop();await file?.close().catch(()=>{});}
