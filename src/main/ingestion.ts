@@ -6,8 +6,9 @@ import { StringDecoder } from 'node:string_decoder';
 import type { Session, Usage, Provenance } from '../shared';
 import { Store } from './store';
 import type {Observation} from './projection';
+import { decodeCompressed, isCompressed, sourcePattern, type Decoded } from './decompress';
 
-type Cursor = { offset: number; inode: number; modified: number; tail: string; tailPending:boolean; decoder: StringDecoder; line: number; id: string | null; forkedFromId:string|null; subagentHistoryStartOrdinal:number|null; identityConflict:boolean; dropping: boolean; anchor: Buffer };
+type Cursor = { offset: number; inode: number; modified: number; tail: string; tailPending:boolean; decoder: StringDecoder; line: number; id: string | null; forkedFromId:string|null; subagentHistoryStartOrdinal:number|null; identityConflict:boolean; dropping: boolean; anchor: Buffer; archive?: string; archiveLabels?: {id:string;label:string|null}[] };
 const integer = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
 const identity = (v: unknown): v is string => typeof v === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(v);
 const usage = (v: any): Usage | null => v && integer(v.input_tokens) && integer(v.output_tokens) && integer(v.cached_input_tokens) && v.cached_input_tokens <= v.input_tokens ? { input: v.input_tokens, output: v.output_tokens, cached: v.cached_input_tokens } : null;
@@ -15,6 +16,8 @@ const timestamp = (v: unknown): string | null => typeof v === 'string' && Number
 const MAX_LINE = 8 * 1024 * 1024;
 const MAX_LABEL_HEADER = 1024 * 1024;
 const SCAN_BATCH_SIZE=128;
+// Archive lines without one of these event names cannot produce an observation, so they skip JSON parsing.
+const relevant=/"(?:session_meta|turn_context|token_count|token_usage_record|compacted|context_compacted|task_started|task_complete|turn_aborted)"/;
 const yieldToEventLoop=()=>new Promise<void>(resolve=>setImmediate(resolve));
 class ScanWriteError extends Error { constructor(readonly cause:unknown){super('Scan write failed');} }
 
@@ -36,9 +39,11 @@ export class Ingestor {
   private running: Promise<void> | null = null;
   private stopped = false;
   private batch:Observation[]=[];
+  /** Compressed archives that failed to decode, by file signature. Retried only after the file changes. */
+  private failedArchives=new Map<string,string>();
   stop() { this.stopped = true; }
   constructor(private store: Store, private projectLabelsEnabled:()=>boolean=()=>false) { for (const s of store.sessions()) this.sessions.set(s.id, s); }
-  reset() { this.sessions.clear(); this.batch=[]; this.cursors.clear(); this.errors.clear(); this.files = 0; this.lastScan = null; }
+  reset() { this.sessions.clear(); this.batch=[]; this.cursors.clear(); this.failedArchives.clear(); this.errors.clear(); this.files = 0; this.lastScan = null; }
   clearProjectLabels(){
     for(const [id,session] of this.sessions){
       const {projectLabel:_stale,...withoutLabel}=session;
@@ -70,7 +75,7 @@ export class Ingestor {
           if(this.stopped)break;
           if (e.isSymbolicLink()) continue;
           if (e.isDirectory()) await walk(join(root, e.name), depth + 1);
-          else if (e.isFile() && e.name.endsWith('.jsonl')) files.add(join(root, e.name));
+          else if (e.isFile() && sourcePattern.test(e.name)) files.add(join(root, e.name));
         }
       } catch { incompleteSources=true; this.error(`root:${root}`, 'A configured directory is unavailable or unreadable.'); }
     };
@@ -79,7 +84,7 @@ export class Ingestor {
     for (const path of files) {
       if (this.stopped) break;
       try {
-        const candidates=await this.read(path);
+        const candidates=isCompressed(path)?await this.readCompressed(path):await this.read(path);
         if(this.projectLabelsEnabled())for(const candidate of candidates){
           if(!projectLabels.has(candidate.id))projectLabels.set(candidate.id,candidate.label);
           else if(projectLabels.get(candidate.id)!==candidate.label)projectLabels.set(candidate.id,null);
@@ -88,10 +93,11 @@ export class Ingestor {
         if(error instanceof ScanWriteError)throw error;
         incompleteSources=true;
         this.cursors.delete(path);
-        this.error(`read:${path}`, 'A telemetry file could not be read; retained prior data.');
+        this.error(`read:${path}`, isCompressed(path)?'A compressed telemetry archive could not be decoded; retained prior data.':'A telemetry file could not be read; retained prior data.');
       }
     }
     for (const path of this.cursors.keys()) if (!files.has(path)) this.cursors.delete(path);
+    for (const path of this.failedArchives.keys()) if (!files.has(path)) this.failedArchives.delete(path);
     if(!this.stopped){
       await this.flushBatch();
       if(!this.stopped){
@@ -191,6 +197,92 @@ export class Ingestor {
     else this.errors.delete(`tail:${path}`);
     return labelUpdates(cursor);
     }finally{await file.close();}
+  }
+  /** Read a whole compressed archive once per file signature. Archives are complete files, not appended logs. */
+  private async readCompressed(path:string):Promise<{id:string;label:string|null}[]>{
+    const file=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    let decoded:Decoded|undefined;let signature='';
+    try{
+      const info=await file.stat();
+      if(!info.isFile())throw new Error('Telemetry source is not a regular file');
+      signature=`${info.ino}:${info.size}:${info.mtimeMs}`;
+      const previous=this.cursors.get(path);
+      if(previous?.archive===signature)return this.projectLabelsEnabled()?previous.archiveLabels??[]:[];
+      const saved=this.store.archive(path);
+      if(saved?.signature!==signature&&this.failedArchives.get(path)===signature)throw new Error('Archive previously failed to decode');
+      if(saved?.signature===signature){
+        // Already ingested and committed in an earlier run. Read only the header for optional labels.
+        const cursor:Cursor={offset:0,inode:info.ino,modified:info.mtimeMs,tail:'',tailPending:false,decoder:new StringDecoder('utf8'),line:0,id:saved.session,forkedFromId:null,subagentHistoryStartOrdinal:null,identityConflict:saved.session===null,dropping:false,anchor:Buffer.alloc(0),archive:signature,archiveLabels:[]};
+        if(this.projectLabelsEnabled()){
+          const header=await this.archiveHeader(file,path);const candidate=header===null?null:this.parseProjectHeader(header);
+          if(candidate)cursor.archiveLabels=[{id:candidate.id,label:candidate.id===saved.session?candidate.label:null}];
+        }
+        this.cursors.set(path,cursor);
+        return this.projectLabelsEnabled()?cursor.archiveLabels!:[];
+      }
+      const previousId=previous?.id??null;
+      this.cursors.delete(path);
+      const cursor:Cursor={offset:0,inode:info.ino,modified:info.mtimeMs,tail:'',tailPending:false,decoder:new StringDecoder('utf8'),line:0,id:null,forkedFromId:null,subagentHistoryStartOrdinal:null,identityConflict:false,dropping:false,anchor:Buffer.alloc(0)};
+      let header:string|null=null;
+      const take=(line:string)=>{
+        cursor.line++;
+        if(!cursor.dropping){if(cursor.line===1&&Buffer.byteLength(line,'utf8')<=MAX_LABEL_HEADER)header=line;if(relevant.test(line))this.consume(path,cursor,line);}
+        cursor.dropping=false;
+      };
+      decoded=decodeCompressed(file,path);
+      // Split on newline bytes. 0x0A never occurs inside a UTF-8 sequence, so each
+      // line decodes on its own and work stays linear even for very long records.
+      let parts:Buffer[]=[];let size=0;
+      const finishLine=()=>{const line=cursor.dropping?'':Buffer.concat(parts,size).toString('utf8');parts=[];size=0;take(line);};
+      for await(const chunk of decoded.stream){
+        if(this.stopped)return [];
+        const data=chunk as Buffer;cursor.offset+=data.length;let start=0;
+        for(;;){
+          const newline=data.indexOf(10,start);const end=newline<0?data.length:newline;
+          if(!cursor.dropping&&end>start){
+            size+=end-start;
+            if(size>MAX_LINE){parts=[];size=0;cursor.dropping=true;this.error(`large:${path}`,'Oversized record skipped.');}
+            else parts.push(data.subarray(start,end));
+          }
+          if(newline<0)break;
+          finishLine();start=newline+1;
+          if(this.batch.length>=SCAN_BATCH_SIZE)await this.flushBatch();
+          if(this.stopped)return [];
+        }
+      }
+      await decoded.done;
+      // A complete archive has no later append: an unterminated last line is its final record.
+      if(size||cursor.dropping)finishLine();
+      const candidate=header===null?null:this.parseProjectHeader(header);
+      const labels:{id:string;label:string|null}[]=[];
+      if(previousId&&(!candidate||candidate.id!==previousId))labels.push({id:previousId,label:null});
+      if(candidate)labels.push({id:candidate.id,label:!cursor.identityConflict&&cursor.id===candidate.id?candidate.label:null});
+      this.store.stageArchive(path,signature,cursor.identityConflict?null:cursor.id);
+      cursor.archive=signature;cursor.archiveLabels=this.projectLabelsEnabled()?labels:[];this.cursors.set(path,cursor);
+      this.failedArchives.delete(path);this.errors.delete(`read:${path}`);
+      return this.projectLabelsEnabled()?labels:[];
+    }catch(error){
+      if(!(error instanceof ScanWriteError)&&!this.stopped&&signature)this.failedArchives.set(path,signature);
+      throw error;
+    }finally{decoded?.stop();await file.close();}
+  }
+  private async archiveHeader(file:Awaited<ReturnType<typeof open>>,path:string):Promise<string|null>{
+    const decoded=decodeCompressed(file,path);let text='';const decoder=new StringDecoder('utf8');
+    try{
+      for await(const chunk of decoded.stream){
+        text+=decoder.write(chunk as Buffer);const at=text.indexOf('\n');
+        if(at>=0)return Buffer.byteLength(text.slice(0,at),'utf8')<=MAX_LABEL_HEADER?text.slice(0,at):null;
+        if(Buffer.byteLength(text,'utf8')>MAX_LABEL_HEADER)return null;
+      }
+      return null;
+    }catch{return null;}finally{decoded.stop();}
+  }
+  private parseProjectHeader(text:string):{id:string;label:string|null}|null{
+    try{
+      const row=JSON.parse(text);const payload=row?.payload;
+      if(row?.type!=='session_meta'||!identity(payload?.id)||!timestamp(row.timestamp))return null;
+      return {id:payload.id,label:projectFolderLabel(payload.cwd)};
+    }catch{return null;}
   }
   private async readProjectHeader(file:Awaited<ReturnType<typeof open>>,size:number):Promise<{id:string;label:string|null}|null>{
     const parts:Buffer[]=[];let offset=0;let newline=-1;

@@ -86,6 +86,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS observations(id TEXT PRIMARY KEY, session TEXT NOT NULL, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS project_labels(id TEXT PRIMARY KEY, label TEXT NOT NULL CHECK(length(label)<=64));
       CREATE TABLE IF NOT EXISTS checkpoints(id TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS archives(path TEXT PRIMARY KEY, signature TEXT NOT NULL, session TEXT);
       CREATE INDEX IF NOT EXISTS observations_projection_v2 ON observations(session, CASE WHEN json_valid(value) THEN json_extract(value,'$.provenance.timestamp') ELSE '' END COLLATE BINARY, id COLLATE BINARY);
       DROP INDEX IF EXISTS observations_session;
       DROP INDEX IF EXISTS observations_projection;
@@ -161,6 +162,19 @@ export class Store {
     return r ? JSON.parse(r.value) : null;
   }
   checkpoints(): Checkpoint[] { return structuredClone(this.checkpointCache); }
+  /** A fully ingested compressed archive, or null. The session is null when its identity was invalid or conflicting. */
+  archive(path:string):{signature:string;session:string|null}|null{
+    const row=this.db.prepare('SELECT signature,session FROM archives WHERE path=?').get(path) as {signature:unknown;session:unknown}|undefined;
+    if(!row)return null;
+    if(typeof row.signature!=='string'||!(row.session===null||isIdentity(row.session)))throw new SyntaxError('Invalid cached archive');
+    return {signature:row.signature,session:row.session as string|null};
+  }
+  /** Record a fully read archive in the active scan, so it commits or rolls back with its observations. */
+  stageArchive(path:string,signature:string,session:string|null){
+    if(!this.scanOpen)throw new Error('No scan transaction is open');
+    if(session!==null&&!isIdentity(session))throw new Error('Invalid archive session');
+    this.db.prepare('INSERT OR REPLACE INTO archives VALUES(?,?,?)').run(path,signature,session);
+  }
   incompleteCoverage(): boolean { return this.coverageIncomplete; }
   stageCoverage(incomplete: boolean) {
     if (!this.scanOpen) throw new Error('No scan transaction is open');
@@ -284,7 +298,7 @@ export class Store {
   clear(preferences: Preferences) {
     if(this.scanOpen)throw new Error('Cannot clear the cache during a scan');
     this.db.exec('BEGIN');
-    try { this.db.exec('DELETE FROM sessions; DELETE FROM seen; DELETE FROM observations; DELETE FROM project_labels; DELETE FROM checkpoints;'); this.set('preferences', preferences); this.db.exec('COMMIT');this.projectLabelCache.clear();this.checkpointCache=[]; }
+    try { this.db.exec('DELETE FROM sessions; DELETE FROM seen; DELETE FROM observations; DELETE FROM project_labels; DELETE FROM checkpoints; DELETE FROM archives;'); this.set('preferences', preferences); this.db.exec('COMMIT');this.projectLabelCache.clear();this.checkpointCache=[]; }
     catch(e) { this.db.exec('ROLLBACK'); throw e; }
     // secure_delete=ON overwrites deleted pages. Avoid a post-commit VACUUM
     // failure that would report a successful clear as though it had rolled back.
