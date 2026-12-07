@@ -7,8 +7,8 @@ import { Store } from './store';
 import { checkpointView, validName } from './checkpoints';
 import { noAlerts, parseAlertLimits } from './alerts';
 
-const editable = ['theme', 'compact', 'alwaysOnTop', 'paused', 'directories', 'onboardingCompleted', 'sampleMode', 'showProjectLabels', 'alerts'] as const;
-const booleans = ['compact', 'alwaysOnTop', 'paused', 'onboardingCompleted', 'sampleMode', 'showProjectLabels'] as const;
+const editable = ['theme', 'compact', 'alwaysOnTop', 'paused', 'directories', 'onboardingCompleted', 'sampleMode', 'showProjectLabels', 'alerts', 'followLatest'] as const;
+const booleans = ['compact', 'alwaysOnTop', 'paused', 'onboardingCompleted', 'sampleMode', 'showProjectLabels', 'followLatest'] as const;
 export class InvalidPreferencesError extends Error {}
 function patch(value: unknown): Partial<Preferences> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid preferences');
@@ -34,7 +34,7 @@ function aliases(value: unknown): Record<string, string> {
 }
 function preferences(saved: unknown, directories: string[]): Preferences {
   const defaults: Preferences = { theme: 'system', compact: true, alwaysOnTop: false,
-    directories, selectedId: null, recentIds: [], paused: false, onboardingCompleted: false, sampleMode: false, aliases: {}, showProjectLabels: false, alerts: { ...noAlerts } };
+    directories, selectedId: null, recentIds: [], paused: false, onboardingCompleted: false, sampleMode: false, aliases: {}, showProjectLabels: false, alerts: { ...noAlerts }, followLatest: false };
   if (saved === null) return defaults;
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Invalid saved preferences');
   const v = saved as Record<string, unknown>;
@@ -98,6 +98,18 @@ export class LensService {
     if (this.prefs.paused || !this.prefs.onboardingCompleted || this.prefs.sampleMode) return;
     try { await this.ingestor.scan(this.prefs.directories); this.ingestor.errors.delete('scan'); }
     catch { this.ingestor.errors.set('scan', 'Scan could not be saved. Check free disk space and cache access, then rescan. Prior saved data is retained.'); }
+    this.follow();
+  }
+  /** Only while followLatest is on: select the session with the newest observed activity. */
+  private follow() {
+    if (this.prefs.followLatest !== true || this.prefs.sampleMode) return;
+    let latest: Session | null = null;
+    for (const s of this.ingestor.sessions.values())
+      if (!latest || s.lastActivity > latest.lastActivity || (s.lastActivity === latest.lastActivity && s.id < latest.id)) latest = s;
+    if (!latest || latest.id === this.prefs.selectedId) return;
+    // Automatic moves do not enter the recent list; that list records the user's own choices.
+    const next = { ...this.prefs, selectedId: latest.id };
+    this.store.set('preferences', next); this.prefs = next;
   }
   rescan(): Promise<Snapshot> {
     if (!this.scanRequest) this.scanRequest = this.enqueue(() => this.scan()).finally(() => { this.scanRequest = null; });
@@ -112,13 +124,15 @@ export class LensService {
       this.prefs = next;
       if (changes.directories !== undefined) this.ingestor.errors.clear();
       await this.scan();
+      this.follow(); // Also applies when ingestion is paused and no scan ran.
     });
   }
   select(id: unknown): Promise<Snapshot> {
     return this.enqueue(() => {
       if (this.prefs.sampleMode && id === sample.id) return;
       if (this.prefs.sampleMode || typeof id !== 'string' || !this.ingestor.sessions.has(id)) throw new Error('Unknown session');
-      const next = { ...this.prefs, selectedId: id, recentIds: [id, ...this.prefs.recentIds.filter(x => x !== id)].slice(0, 10) };
+      // A manual choice always wins: it turns follow mode off.
+      const next = { ...this.prefs, selectedId: id, followLatest: false, recentIds: [id, ...this.prefs.recentIds.filter(x => x !== id)].slice(0, 10) };
       this.store.set('preferences', next); this.prefs = next;
     });
   }

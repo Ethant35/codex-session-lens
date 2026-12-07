@@ -15,6 +15,8 @@ export interface Preferences {
   directories: string[]; selectedId: string | null; recentIds: string[]; paused: boolean;
   onboardingCompleted?: boolean; sampleMode?: boolean; aliases?: Record<string, string>; showProjectLabels?: boolean;
   alerts?: AlertLimits;
+  /** Off by default. Follows the most recently active session in the logs, not the foreground conversation. */
+  followLatest?: boolean;
 }
 /** Token-count limits. null turns a limit off. Neither is a share of plan allowance. */
 export interface AlertLimits { contextPercent: number | null; projectWeeklyTokens: number | null; }
