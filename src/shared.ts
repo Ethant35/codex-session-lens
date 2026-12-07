@@ -14,6 +14,13 @@ export interface Preferences {
   theme: 'system' | 'light' | 'dark'; compact: boolean; alwaysOnTop: boolean;
   directories: string[]; selectedId: string | null; recentIds: string[]; paused: boolean;
   onboardingCompleted?: boolean; sampleMode?: boolean; aliases?: Record<string, string>; showProjectLabels?: boolean;
+  alerts?: AlertLimits;
+}
+/** Token-count limits. null turns a limit off. Neither is a share of plan allowance. */
+export interface AlertLimits { contextPercent: number | null; projectWeeklyTokens: number | null; }
+export interface AlertItem {
+  kind: 'context' | 'project'; key: string; title: string; detail: string;
+  status: 'over' | 'below' | 'unavailable';
 }
 export interface Checkpoint {
   id: string; sessionId: string; name: string; createdAt: string;
@@ -27,6 +34,7 @@ export interface Snapshot {
   recovery?: { message: string; canRebuild: boolean };
   sessions: Session[]; preferences: Preferences;
   checkpoints?: CheckpointView[];
+  alerts?: AlertItem[];
   diagnostics: { errors: number; files: number; lastScan: string | null; messages: string[]; blockedRequests: number };
 }
 export interface WeeklyState {

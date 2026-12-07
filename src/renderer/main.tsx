@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { WeeklyView } from './weekly-view';
 import { createRoot } from 'react-dom/client';
-import type { CheckpointView, Preferences, Provenance, Session, Snapshot } from '../shared';
+import type { AlertItem, AlertLimits, CheckpointView, Preferences, Provenance, Session, Snapshot } from '../shared';
 
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
 
@@ -82,6 +82,45 @@ function Checkpoints({ points, busy, act }: { points: CheckpointView[]; busy: bo
     </form>
     </details>
   </details>;
+}
+
+const alertStatus = { over: 'Limit passed', below: 'Below limit', unavailable: 'Unavailable' } as const;
+function AlertStrip({ items }: { items: AlertItem[] }) {
+  return <section className="alert-strip" aria-label="Usage alerts">
+    <p className="section-label">USAGE ALERTS · TOKEN-BASED</p>
+    <ul>{items.map(item => <li key={`${item.key}-${item.title}`} className={`alert-item ${item.status}`} data-testid={`alert-${item.kind}`} data-status={item.status}>
+      <span className="alert-status">{alertStatus[item.status]}</span> <strong>{item.title}</strong><small>{item.detail}</small>
+    </li>)}</ul>
+    <p className="field-hint">Token counts from local session logs, not plan allowance or plan remaining.</p>
+  </section>;
+}
+
+function AlertSettings({ limits, busy, save }: { limits: AlertLimits; busy: boolean; save(value: AlertLimits): Promise<boolean> }) {
+  const [contextOn, setContextOn] = useState(limits.contextPercent !== null);
+  const [context, setContext] = useState(String(limits.contextPercent ?? 80));
+  const [projectOn, setProjectOn] = useState(limits.projectWeeklyTokens !== null);
+  const [project, setProject] = useState(String(limits.projectWeeklyTokens ?? 5000000));
+  const [saved, setSaved] = useState(false);
+  const contextValue = Number(context), projectValue = Number(project);
+  const contextValid = Number.isInteger(contextValue) && contextValue >= 1 && contextValue <= 100;
+  const projectValid = Number.isSafeInteger(projectValue) && projectValue >= 1 && projectValue <= 1e13;
+  const valid = (!contextOn || contextValid) && (!projectOn || projectValid);
+  return <form className="alert-settings" onSubmit={event => { event.preventDefault(); if (!valid) return;
+    void save({ contextPercent: contextOn ? contextValue : null, projectWeeklyTokens: projectOn ? projectValue : null }).then(setSaved); }}>
+    <h3 className="folders-title">Usage alerts</h3>
+    <p id="alert-help" className="setting-note">Off by default. Alerts use token counts from local logs. They are not plan allowance or plan remaining. Unknown or incomplete telemetry shows as unavailable and never fires an alert.</p>
+    <div className="alert-row">
+      <label className="toggle-field"><input type="checkbox" checked={contextOn} onChange={event => { setContextOn(event.target.checked); setSaved(false); }} />Context estimate alert</label>
+      <label className="field">Last-request context estimate, percent<input aria-label="Context alert percent" aria-describedby="alert-help" type="number" min={1} max={100} step={1} disabled={!contextOn} value={context} aria-invalid={contextOn && !contextValid || undefined} onChange={event => { setContext(event.target.value); setSaved(false); }} /></label>
+    </div>
+    <div className="alert-row">
+      <label className="toggle-field"><input type="checkbox" checked={projectOn} onChange={event => { setProjectOn(event.target.checked); setSaved(false); }} />Project weekly token alert</label>
+      <label className="field">Input + output tokens per project, Monday–Sunday<input aria-label="Project weekly token limit" aria-describedby="alert-help" type="number" min={1} step={1} disabled={!projectOn} value={project} aria-invalid={projectOn && !projectValid || undefined} onChange={event => { setProject(event.target.value); setSaved(false); }} /></label>
+    </div>
+    <p className="field-hint">The context alert watches the selected session. The project alert rereads this week’s history every 10 minutes while ingestion runs. Notifications are sent by macOS.</p>
+    <button type="submit" className="quiet-button" disabled={busy || !valid}>Save alerts</button>
+    {saved && <span className="saved-name" role="status">Alerts saved</span>}
+  </form>;
 }
 
 function App() {
@@ -280,6 +319,8 @@ function App() {
       </details>
     </section>}
 
+    {snapshot && (snapshot.alerts?.length ?? 0) > 0 && <AlertStrip items={snapshot.alerts!} />}
+
     {snapshot && !snapshot.recovery && prefs?.onboardingCompleted !== false && selected ? <>
       <section className="summary-card" aria-label="Selected session metrics">
         <div className="metrics-grid">
@@ -344,6 +385,7 @@ function App() {
         <label className="toggle-field"><input type="checkbox" aria-describedby="project-label-help" checked={prefs?.showProjectLabels ?? false} onChange={event => setPreference({ showProjectLabels: event.target.checked })} />Show project folder labels</label>
       </div>
       <p id="project-label-help" className="setting-note">Stores local folder names from session metadata. Names may repeat.</p>
+      {!snapshot.recovery && <AlertSettings limits={prefs?.alerts ?? { contextPercent: null, projectWeeklyTokens: null }} busy={busy} save={alerts => setPreference({ alerts })} />}
       <h3 className="folders-title">Session folders</h3>
       <FolderFields text={directoriesText} setText={editFolders} busy={busy} error={actionError} choose={() => void chooseFolders()} prefix="settings" />
       <div className="form-actions"><button type="button" className="primary-button" disabled={busy} onClick={() => { const directories = directoriesText.split('\n').map(item => item.trim()).filter(Boolean); void mutate(() => window.lens.preferences({ directories })).then(saved => { if (saved) setEditingDirectories(false); }); }}>Save directories</button>
