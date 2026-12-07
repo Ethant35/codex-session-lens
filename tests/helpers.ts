@@ -53,7 +53,7 @@ export async function launchLens(source?: string, data?: string, options: { fres
   const app = await electron.launch({
     executablePath,
     args: process.env.LENS_VISIBLE_TESTS==='1'?[]:['--background'],
-    env: { ...process.env, LENS_DATA_DIR: dataDir, LENS_SESSION_DIR: sessionDir },
+    env: { ...process.env, LENS_DATA_DIR: dataDir, LENS_SESSION_DIR: sessionDir, LENS_SUPPRESS_NOTIFICATIONS: '1' },
   });
   processes.set(app,app.process());
   let page: Page;

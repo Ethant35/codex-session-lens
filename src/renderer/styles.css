@@ -407,3 +407,14 @@ button, input, textarea, select { max-width: 100%; }
 .weekly-help summary { cursor: pointer; }
 
 @media (max-width: 400px) { .weekly-dates, .weekly-totals { grid-template-columns: minmax(0, 1fr); } }
+
+.alert-strip { margin: 12px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.alert-strip ul { list-style: none; margin: 6px 0; padding: 0; display: grid; gap: 6px; }
+.alert-item { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; font-size: 11px; color: var(--text); }
+.alert-item small { grid-column: 2; color: var(--muted); font-size: 10px; line-height: 1.45; }
+.alert-status { font-size: 9px; font-weight: 750; letter-spacing: .04em; padding: 2px 6px; border-radius: 999px; background: var(--panel-soft); color: var(--muted); align-self: start; }
+.alert-item.over .alert-status { color: var(--warning-text); background: color-mix(in srgb, var(--warning) 18%, var(--panel)); }
+.alert-item.below .alert-status { color: var(--teal-dark); background: var(--teal-soft); }
+.alert-settings { margin-top: 14px; display: grid; gap: 8px; }
+.alert-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; align-items: end; }
+.alert-settings button { justify-self: start; }

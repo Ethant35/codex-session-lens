@@ -5,8 +5,9 @@ import type { Preferences, Session, Snapshot } from '../shared';
 import { Ingestor } from './ingestion';
 import { Store } from './store';
 import { checkpointView, validName } from './checkpoints';
+import { noAlerts, parseAlertLimits } from './alerts';
 
-const editable = ['theme', 'compact', 'alwaysOnTop', 'paused', 'directories', 'onboardingCompleted', 'sampleMode', 'showProjectLabels'] as const;
+const editable = ['theme', 'compact', 'alwaysOnTop', 'paused', 'directories', 'onboardingCompleted', 'sampleMode', 'showProjectLabels', 'alerts'] as const;
 const booleans = ['compact', 'alwaysOnTop', 'paused', 'onboardingCompleted', 'sampleMode', 'showProjectLabels'] as const;
 export class InvalidPreferencesError extends Error {}
 function patch(value: unknown): Partial<Preferences> {
@@ -18,7 +19,9 @@ function patch(value: unknown): Partial<Preferences> {
   for (const key of booleans) if (v[key] !== undefined && typeof v[key] !== 'boolean') throw new Error('Invalid setting');
   if (v.directories !== undefined && (!Array.isArray(v.directories) || v.directories.length > 20 ||
     v.directories.some(d => typeof d !== 'string' || !isAbsolute(d) || d.length > 4096 || d.includes('\0')))) throw new Error('Use absolute directories');
-  return structuredClone(value) as Partial<Preferences>;
+  const result = structuredClone(value) as Partial<Preferences>;
+  if (v.alerts !== undefined) result.alerts = parseAlertLimits(v.alerts);
+  return result;
 }
 
 function aliases(value: unknown): Record<string, string> {
@@ -31,7 +34,7 @@ function aliases(value: unknown): Record<string, string> {
 }
 function preferences(saved: unknown, directories: string[]): Preferences {
   const defaults: Preferences = { theme: 'system', compact: true, alwaysOnTop: false,
-    directories, selectedId: null, recentIds: [], paused: false, onboardingCompleted: false, sampleMode: false, aliases: {}, showProjectLabels: false };
+    directories, selectedId: null, recentIds: [], paused: false, onboardingCompleted: false, sampleMode: false, aliases: {}, showProjectLabels: false, alerts: { ...noAlerts } };
   if (saved === null) return defaults;
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Invalid saved preferences');
   const v = saved as Record<string, unknown>;

@@ -1,9 +1,10 @@
-import { app, BrowserWindow, ipcMain, session, screen, Menu, dialog } from 'electron';
+import { app, BrowserWindow, ipcMain, session, screen, Menu, dialog, Notification } from 'electron';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import type { WeeklyState } from '../shared';
+import type { AlertItem, WeeklyState } from '../shared';
+import { AlertNotifier, contextAlert, currentWeek, projectAlerts, type ProjectScan } from './alerts';
 import { CacheHost } from './cache';
 import { LocalDiagnostics } from './diagnostics';
 import type { Snapshot } from '../shared';
@@ -40,8 +41,64 @@ let shutdownComplete = false;
 let saveBounds: NodeJS.Timeout;
 const renderer = join(__dirname, '../renderer/index.html');
 const snapshot = (): Snapshot => {
-  const value = lens.snapshot(); value.diagnostics.blockedRequests = blockedRequests; return value;
+  const value = lens.snapshot(); value.diagnostics.blockedRequests = blockedRequests;
+  value.alerts = alerts(value); return value;
 };
+// Token-based alerts. The weekly project check reuses the read-only weekly worker.
+const PROJECT_SCAN_INTERVAL_MS = 10 * 60 * 1000;
+const notifier = new AlertNotifier();
+let projectScan: ProjectScan & { finishedAt?: number } = { status: 'idle' };
+let projectWorker: Worker | null = null;
+const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+function blockedReason(value: Snapshot): string | null {
+  if (value.recovery) return 'Cache unavailable. Alerts need live telemetry.';
+  if (value.preferences.sampleMode) return 'Synthetic sample mode is on. Alerts use live telemetry only.';
+  if (value.preferences.onboardingCompleted === false) return 'Setup is not complete.';
+  if (value.preferences.paused) return 'Ingestion is paused.';
+  if (value.preferences.directories.length === 0) return 'No session folders are configured.';
+  return null;
+}
+function alerts(value: Snapshot): AlertItem[] {
+  const limits = value.preferences.alerts;
+  if (!limits) return [];
+  const blocked = blockedReason(value);
+  const selected = value.sessions.find(s => s.id === value.preferences.selectedId) ?? null;
+  const context = contextAlert(limits.contextPercent, selected, { blocked, scanIncomplete: value.diagnostics.errors > 0 });
+  return [...(context ? [context] : []), ...projectAlerts(limits.projectWeeklyTokens, projectScan, currentWeek(new Date(), zone()), { blocked })];
+}
+const stopProjectScan = () => {
+  const worker = projectWorker; projectWorker = null;
+  if (worker) { worker.postMessage('cancel'); const deadline = setTimeout(() => void worker.terminate(), 2000); deadline.unref(); worker.once('exit', () => clearTimeout(deadline)); }
+  projectScan = { status: 'idle' };
+};
+function refreshProjectScan(value: Snapshot) {
+  const limit = value.preferences.alerts?.projectWeeklyTokens ?? null;
+  if (limit === null || blockedReason(value) || closing) { if (projectWorker || projectScan.status !== 'idle') stopProjectScan(); return; }
+  if (projectWorker) return;
+  const week = currentWeek(new Date(), zone());
+  const fresh = projectScan.report?.startDate === week.start && Date.now() - (projectScan.finishedAt ?? 0) < PROJECT_SCAN_INTERVAL_MS;
+  if (fresh || (projectScan.status === 'error' && Date.now() - (projectScan.finishedAt ?? 0) < PROJECT_SCAN_INTERVAL_MS)) return;
+  const worker = new Worker(join(__dirname, 'weekly-runner.cjs'), { workerData: { roots: value.preferences.directories, startDate: week.start, endDate: week.end, timeZone: zone() } });
+  projectWorker = worker;
+  // Keep the previous report visible while a refresh runs; a week change hides it.
+  if (projectScan.status !== 'complete') projectScan = { status: 'running' };
+  const done = (next: ProjectScan) => { if (projectWorker !== worker) return; projectWorker = null; projectScan = { ...next, finishedAt: Date.now() }; };
+  worker.once('message', result => done(result.ok ? { status: 'complete', report: result.report } : { status: 'error' }));
+  worker.once('error', error => { diagnostics?.record('operation_failed', error); done({ status: 'error' }); });
+  worker.once('exit', () => done({ status: 'error' }));
+}
+function notify(items: AlertItem[]) {
+  for (const item of items) {
+    const payload = { title: 'Session Lens · token alert', body: `${item.title}. ${item.detail}` };
+    if (process.env.LENS_SUPPRESS_NOTIFICATIONS === '1') { ((globalThis as any).lensNotifications ??= []).push(payload); continue; }
+    if (Notification.isSupported()) new Notification({ ...payload, silent: false }).show();
+  }
+}
+function checkAlerts() {
+  const value = snapshot();
+  refreshProjectScan(value);
+  notify(notifier.update(value.alerts ?? []));
+}
 const scan = () => lens.rescan();
 let weekly: WeeklyState = { status: 'idle' };
 let weeklyWorker: Worker | null = null;
@@ -135,22 +192,23 @@ app.whenReady().then(async () => {
   });
   handle('lens:alias', async (id: unknown, label: unknown) => { await lens.alias(id, label); return snapshot(); });
   handle('lens:checkpoint', async (action: unknown, id: unknown, value: unknown) => { await lens.checkpoint(action, id, value); return snapshot(); });
-  handle('lens:recover',async (action: unknown) => { stopWeekly(); weekly = { status: 'idle' }; await lens.recover(action); diagnostics?.record(lens.snapshot().recovery ? 'cache_unavailable' : 'cache_recovered'); return snapshot(); });
+  handle('lens:recover',async (action: unknown) => { stopWeekly(); weekly = { status: 'idle' }; stopProjectScan(); await lens.recover(action); diagnostics?.record(lens.snapshot().recovery ? 'cache_unavailable' : 'cache_recovered'); return snapshot(); });
   handle('lens:select',async (id: unknown) => { await lens.select(id); return snapshot(); });
   handle('lens:preferences',async (value: unknown) => {
     const oldPrefs = snapshot().preferences;
     await lens.preferences(value);
     const newPrefs = snapshot().preferences;
     if (JSON.stringify(oldPrefs.directories) !== JSON.stringify(newPrefs.directories) || oldPrefs.paused !== newPrefs.paused || oldPrefs.sampleMode !== newPrefs.sampleMode || oldPrefs.onboardingCompleted !== newPrefs.onboardingCompleted) {
-      stopWeekly(); weekly = { status: 'idle' };
+      stopWeekly(); weekly = { status: 'idle' }; stopProjectScan();
     }
+    if (JSON.stringify(oldPrefs.alerts) !== JSON.stringify(newPrefs.alerts)) checkAlerts();
     win?.setAlwaysOnTop(snapshot().preferences.alwaysOnTop); return snapshot();
   });
   handle('lens:rescan',async () => {await scan(); return snapshot();});
-  handle('lens:clear',async () => { stopWeekly(); weekly = { status: 'idle' }; await lens.clear(); return snapshot(); });
+  handle('lens:clear',async () => { stopWeekly(); weekly = { status: 'idle' }; stopProjectScan(); notifier.reset(); await lens.clear(); return snapshot(); });
   Menu.setApplicationMenu(Menu.buildFromTemplate([{label:'Codex Session Lens',submenu:[{role:'about'},{type:'separator'},{role:'hide'},{role:'quit'}]},{role:'editMenu'},{role:'windowMenu'}]));
   createWindow();
-  const scanSafely = () => { void scan().catch(error => { if (!closing) diagnostics?.record('operation_failed', error); }); };
+  const scanSafely = () => { void scan().then(() => { if (!closing) checkAlerts(); }).catch(error => { if (!closing) diagnostics?.record('operation_failed', error); }); };
   scanSafely(); timer=setInterval(() => { if (!closing) scanSafely(); },1000);
   app.on('activate',() => {if (!win) createWindow();});
 });
@@ -160,7 +218,7 @@ app.on('before-quit', event => {
   if (shutdownComplete || !lens) return;
   event.preventDefault();
   if (closing) return;
-  closing=true; stopWeekly();
+  closing=true; stopWeekly(); stopProjectScan();
   clearInterval(timer); clearTimeout(saveBounds);
   const bounds = win && !win.isDestroyed() ? win.getBounds() : undefined;
   void lens.close(bounds).then(() => { shutdownComplete = true; app.quit(); }, error => { diagnostics?.record('shutdown_failed', error); app.exit(1); });

@@ -13,6 +13,8 @@ Requires Apple Silicon and a macOS version supported by Electron 45. Release 1.4
 
 Open **Weekly usage**, select a date range, and scan to rank projects by recorded input and output. Expand a project to inspect its sessions and parent or child contributions. See the [weekly usage guide](docs/weekly-usage.md).
 
+Optional token-based usage alerts can notify you when the selected session's last-request context estimate or a project's weekly tokens pass a limit you set. They are off by default and never claim to show plan allowance. See [usage alerts](docs/usage-alerts.md).
+
 Open **Checkpoints** to save a baseline and compare observed token changes and compactions. See [checkpoint use and CLI commands](docs/checkpoints.md).
 
 - Search and select a session manually; Cmd+K focuses search. Selection is saved and never changed just because another session becomes active. A name you assign is a private local alias for that observed session ID, not a title read from its prompts. If there is no alias, identify sessions by model, date or ID.
