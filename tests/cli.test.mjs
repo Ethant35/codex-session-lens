@@ -130,3 +130,19 @@ test('CLI checkpoints persist across scans without Electron or the HUD cache', a
   assert.equal(command('--source',f.source).status,2);
   assert.equal(f.run('checkpoint','--session','cli-session').status,2);
 });
+
+test('weekly --export csv and json mark unknown values and reject other formats', async t => {
+  const f = await setup(t);
+  await writeFile(join(f.source, 'unknown.jsonl'), [JSON.stringify({ type: 'session_meta', timestamp: '2026-10-22T09:00:00Z', payload: { id: 'unknown-usage', cwd: '/synthetic/p' } }),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-10-22T09:30:00Z', payload: { type: 'token_count', info: { total_token_usage: usage } } })].join('\n') + '\n');
+  const args = ['weekly', '--source', f.source, '--start', '2026-10-19', '--end', '2026-10-25', '--timezone', 'UTC'];
+  const csv = f.run(...args, '--export', 'csv');
+  assert.equal(csv.status, 2, csv.stderr);
+  assert.match(csv.stdout, /^row_type,start_date,end_date/);
+  assert.match(csv.stdout, /\r\nsession,2026-10-19,2026-10-25,UTC,[0-9a-f]+,p,unknown-usage,,root,unknown,unknown,unknown,unknown,/);
+  const json = JSON.parse(f.run(...args, '--export', 'json').stdout);
+  assert.equal(json.format, 'codex-session-lens-weekly-usage');
+  assert.equal(json.projects.flatMap(p => p.sessions).find(s => s.id === 'unknown-usage').own.observed, null);
+  assert.equal(f.run(...args, '--export', 'xml').status, 2);
+  assert.equal(await readFile(f.path, 'utf8'), fixture);
+});
