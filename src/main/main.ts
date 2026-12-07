@@ -6,6 +6,8 @@ import { Worker } from 'node:worker_threads';
 import type { AlertItem, WeeklyState } from '../shared';
 import { AlertNotifier, contextAlert, currentWeek, projectAlerts, type ProjectScan } from './alerts';
 import { CacheHost } from './cache';
+import { writeFile } from 'node:fs/promises';
+import { weeklyCsv, weeklyExport } from '../weekly-export';
 import { LocalDiagnostics } from './diagnostics';
 import type { Snapshot } from '../shared';
 
@@ -148,6 +150,24 @@ app.whenReady().then(async () => {
   handle('lens:snapshot',snapshot);
   handle('lens:weekly-status', () => weekly);
   handle('lens:weekly-cancel', () => { stopWeekly(); return weekly; });
+  let exporting = false;
+  handle('lens:weekly-export', async (format: unknown) => {
+    if (format !== 'csv' && format !== 'json') throw new Error('Invalid export format');
+    const report = weekly.status === 'complete' ? weekly.report : undefined;
+    if (!report || !win || exporting || closing) return { saved: false };
+    const data = weeklyExport(report);
+    const content = format === 'csv' ? weeklyCsv(data) : JSON.stringify(data, null, 2) + '\n';
+    exporting = true;
+    try {
+      const result = await dialog.showSaveDialog(win, { title: 'Export weekly usage', buttonLabel: 'Export',
+        defaultPath: join(app.getPath('documents'), `session-lens-weekly-${report.startDate}-to-${report.endDate}.${format}`),
+        filters: [format === 'csv' ? { name: 'CSV', extensions: ['csv'] } : { name: 'JSON', extensions: ['json'] }],
+        properties: ['createDirectory', 'showOverwriteConfirmation'] });
+      if (result.canceled || !result.filePath) return { saved: false };
+      await writeFile(result.filePath, content, { mode: 0o600 });
+      return { saved: true };
+    } finally { exporting = false; }
+  });
   handle('lens:weekly-scan', (start: unknown, end: unknown) => {
     const state = snapshot();
     if (closing || weeklyWorker) return weekly;

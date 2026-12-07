@@ -45,6 +45,7 @@ export interface LensAPI {
   weeklyStatus(): Promise<WeeklyState>;
   weeklyScan(startDate: string, endDate: string): Promise<WeeklyState>;
   weeklyCancel(): Promise<WeeklyState>;
+  weeklyExport(format: 'csv' | 'json'): Promise<{ saved: boolean }>;
   checkpoint(action: 'create' | 'select' | 'delete', sessionId: string, value: string): Promise<Snapshot>;
   chooseDirectories(): Promise<string[] | null>;
   alias(id: string, label: string): Promise<Snapshot>;

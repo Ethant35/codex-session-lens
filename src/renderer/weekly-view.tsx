@@ -14,6 +14,7 @@ export function WeeklyView({ prefs, recovery }: { prefs: Preferences; recovery: 
   const [start, setStart] = useState(initial.start), [end, setEnd] = useState(initial.end);
   const [state, setState] = useState<WeeklyState>({ status: 'idle' });
   const [error, setError] = useState(false);
+  const [exported, setExported] = useState<string | null>(null);
   useEffect(() => {
     if (state.status !== 'running') return;
     let alive = true;
@@ -48,7 +49,7 @@ export function WeeklyView({ prefs, recovery }: { prefs: Preferences; recovery: 
     </form>
     {blocked && <p className="field-hint">Use your session folders to scan history.</p>}
     <p className="field-hint">Both dates included · Mac time zone · cached input included in input</p>
-    {error && <p role="alert">History scan could not start. Check the date range and session folders.</p>}
+    {error && <p role="alert">{report ? 'Export could not be saved. Check the folder and try again.' : 'History scan could not start. Check the date range and session folders.'}</p>}
     {state.message && <p role="status">{state.message}</p>}
     <details className="weekly-help"><summary>Coverage and counting</summary>
       <p>Include both sessions and archived_sessions in Settings for full local history. Project names are read for this report. Missing logs can reduce totals.</p>
@@ -76,6 +77,14 @@ export function WeeklyView({ prefs, recovery }: { prefs: Preferences; recovery: 
         </details>
       </li>)}</ol>
       {report.projects.length === 0 && <p>No recorded usage in this date range.</p>}
+      <div className="form-actions weekly-export" role="group" aria-label="Export weekly usage">
+        {(['csv', 'json'] as const).map(format => <button key={format} type="button" className="quiet-button" onClick={() => {
+          setExported(null); setError(false);
+          void window.lens.weeklyExport(format).then(r => setExported(r.saved ? `Exported ${format.toUpperCase()}.` : null)).catch(() => setError(true));
+        }}>Export {format.toUpperCase()}</button>)}
+        {exported && <span role="status">{exported}</span>}
+      </div>
+      <p className="field-hint">Exports include the date range, projects, sessions and the root/child split. Unknown values are marked unknown, not zero.</p>
     </div>}
   </section>;
 }

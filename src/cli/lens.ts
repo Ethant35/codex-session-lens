@@ -8,12 +8,13 @@ import { Store } from '../main/store';
 import { Ingestor } from '../main/ingestion';
 import { LensService } from '../main/service';
 import { scanWeekly } from '../main/weekly';
+import { weeklyCsv, weeklyExport } from '../weekly-export';
 
 const help = `Session Lens CLI — no Electron, windows, Dock icon, or app dialogs.
 
 Usage: lens scan --source DIRECTORY [--source DIRECTORY ...] [--cache DIRECTORY]
        lens checkpoint --cache DIRECTORY --session ID [--name NAME | --select ID | --delete ID]
-       lens weekly --source DIRECTORY [--source DIRECTORY ...] --start YYYY-MM-DD --end YYYY-MM-DD [--timezone IANA_ZONE]
+       lens weekly --source DIRECTORY [--source DIRECTORY ...] --start YYYY-MM-DD --end YYYY-MM-DD [--timezone IANA_ZONE] [--export csv|json]
        lens --help
 
 Reads local JSONL sources once and prints normalized sessions and diagnostics as JSON.
@@ -23,6 +24,7 @@ lens-cli.sqlite database for replay/restart checks; it never opens the HUD cache
 Checkpoints use that separate CLI cache. Run scan with --cache first. With no
 action flag, checkpoint lists saved points and observed changes for the session.
 --name saves the latest scanned totals; it does not scan or call a model.
+weekly --export prints the export format to stdout. Unknown values stay unknown, never zero.
 Exit codes: 0 clean scan, 1 operation failed, 2 invalid arguments or scan diagnostics,
 130 interrupted, 143 terminated. No network access or model calls.
 `;
@@ -33,7 +35,7 @@ async function main() {
     options = parseArgs({ allowPositionals: true, options: {
       help: { type: 'boolean', short: 'h' },
       source: { type: 'string', multiple: true },
-      cache: { type: 'string' }, start: { type: 'string' }, end: { type: 'string' }, timezone: { type: 'string' },
+      cache: { type: 'string' }, export: { type: 'string' }, start: { type: 'string' }, end: { type: 'string' }, timezone: { type: 'string' },
       session: { type: 'string' }, name: { type: 'string' },
       select: { type: 'string' }, delete: { type: 'string' },
     } });
@@ -42,7 +44,8 @@ async function main() {
     if (options.positionals.length !== 1 || !['scan','checkpoint','weekly'].includes(command) ||
         (v.cache !== undefined && !v.cache.trim())) throw new Error('Invalid arguments');
     if (command === 'weekly' && (!v.source?.length || !v.start || !v.end || [v.cache,v.session,v.name,v.select,v.delete].some(x=>x!==undefined))) throw new Error('Invalid weekly arguments');
-    if (command !== 'weekly' && [v.start,v.end,v.timezone].some(x=>x!==undefined)) throw new Error('Invalid arguments');
+    if (command !== 'weekly' && [v.start,v.end,v.timezone,v.export].some(x=>x!==undefined)) throw new Error('Invalid arguments');
+    if (v.export !== undefined && v.export !== 'csv' && v.export !== 'json') throw new Error('Invalid export format');
     if (command === 'scan' && (!v.source?.length || v.source.some(s => !s.trim()) ||
         [v.session,v.name,v.select,v.delete].some(x => x !== undefined))) throw new Error('Invalid scan arguments');
     if (command === 'checkpoint' && (!v.cache || !v.session || v.source !== undefined ||
@@ -55,7 +58,7 @@ async function main() {
 
   if(options.positionals[0]==='weekly'){
     const controller=new AbortController();let exit=130;const stop=()=>controller.abort();const terminate=()=>{exit=143;controller.abort();};process.once('SIGINT',stop);process.once('SIGTERM',terminate);
-    try{const v=options.values;const report=await scanWeekly(v.source!.map(s=>resolve(s)),v.start!,v.end!,{timeZone:v.timezone,signal:controller.signal,onProgress:n=>{if(n%100===0)process.stderr.write(`Scanned ${n} source files.\n`);}});process.stdout.write(JSON.stringify(report,null,2)+'\n');process.exitCode=report.gaps.length?2:0;}catch(error){if(controller.signal.aborted)process.exitCode=exit;else throw error;}finally{process.removeListener('SIGINT',stop);process.removeListener('SIGTERM',terminate);}
+    try{const v=options.values;const report=await scanWeekly(v.source!.map(s=>resolve(s)),v.start!,v.end!,{timeZone:v.timezone,signal:controller.signal,onProgress:n=>{if(n%100===0)process.stderr.write(`Scanned ${n} source files.\n`);}});const out=v.export===undefined?JSON.stringify(report,null,2)+'\n':v.export==='csv'?weeklyCsv(weeklyExport(report)):JSON.stringify(weeklyExport(report),null,2)+'\n';process.stdout.write(out);process.exitCode=report.gaps.length?2:0;}catch(error){if(controller.signal.aborted)process.exitCode=exit;else throw error;}finally{process.removeListener('SIGINT',stop);process.removeListener('SIGTERM',terminate);}
     return;
   }
   let temporary: string | undefined;
