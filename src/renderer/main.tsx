@@ -293,6 +293,7 @@ function App() {
       <div className="session-heading">
         <div>
           <h1 data-testid="selected-session-name">{selected ? localName(selected) ?? (prefs?.showProjectLabels ? selected.projectLabel : undefined) ?? selected.model ?? 'Selected session' : 'Select session'}</h1>
+          {prefs?.followLatest && !prefs.sampleMode && <p className="follow-badge" data-testid="follow-badge">Following latest activity · may not be the Codex chat in front of you</p>}
           {selected && <p className="selected-session-meta">{selected.model ?? 'Model unavailable'} · {formatTime(selected.lastActivity)}{prefs?.showProjectLabels && localName(selected) && selected.projectLabel ? ` · ${selected.projectLabel}` : ''}</p>}
         </div>
       </div>
@@ -383,8 +384,10 @@ function App() {
         <label className="toggle-field"><input type="checkbox" checked={prefs?.alwaysOnTop ?? false} onChange={event => setPreference({ alwaysOnTop: event.target.checked })} />Always on top</label>
         <label className="toggle-field"><input type="checkbox" checked={prefs?.paused ?? false} onChange={event => setPreference({ paused: event.target.checked })} />Pause ingestion</label>
         <label className="toggle-field"><input type="checkbox" aria-describedby="project-label-help" checked={prefs?.showProjectLabels ?? false} onChange={event => setPreference({ showProjectLabels: event.target.checked })} />Show project folder labels</label>
+        <label className="toggle-field"><input type="checkbox" aria-describedby="follow-help" checked={prefs?.followLatest ?? false} onChange={event => setPreference({ followLatest: event.target.checked })} />Follow latest activity</label>
       </div>
       <p id="project-label-help" className="setting-note">Stores local folder names from session metadata. Names may repeat.</p>
+      <p id="follow-help" className="setting-note">Off by default. When on, Lens shows the session with the most recent activity in your logs, including child sessions. That is not necessarily the Codex conversation in front of you. Choosing a session turns this off.</p>
       {!snapshot.recovery && <AlertSettings limits={prefs?.alerts ?? { contextPercent: null, projectWeeklyTokens: null }} busy={busy} save={alerts => setPreference({ alerts })} />}
       <h3 className="folders-title">Session folders</h3>
       <FolderFields text={directoriesText} setText={editFolders} busy={busy} error={actionError} choose={() => void chooseFolders()} prefix="settings" />
@@ -395,7 +398,7 @@ function App() {
         <div className="diagnostic-stats"><span><b>{snapshot?.diagnostics.errors ?? 0}</b> ingestion errors</span><span><b>{snapshot?.diagnostics.blockedRequests ?? 0}</b> blocked requests</span><span>Last scan <b>{formatTime(snapshot?.diagnostics.lastScan)}</b></span></div>
         {(snapshot?.diagnostics.messages ?? []).length > 0 ? <ul>{snapshot!.diagnostics.messages.map((message, index) => <li key={`${index}-${message}`}>{message}</li>)}</ul> : <p className="subdued">No diagnostic messages.</p>}
       </div>
-      <details className="help-details"><summary>About selection and updates</summary><p>Selection is manual. Session Lens cannot identify your foreground Codex chat. Local names are labels you assign, not verified chat titles. Prompts and messages are not collected.</p><p>To update, download the next release from github.com/Ethant35/codex-session-lens/releases, quit Session Lens, and replace the app in Applications. Your cache and settings stay on this Mac.</p></details>
+      <details className="help-details"><summary>About selection and updates</summary><p>Selection is manual. Session Lens cannot identify your foreground Codex chat. The optional Follow latest activity setting follows the most recently active session in the logs instead. Local names are labels you assign, not verified chat titles. Prompts and messages are not collected.</p><p>To update, download the next release from github.com/Ethant35/codex-session-lens/releases, quit Session Lens, and replace the app in Applications. Your cache and settings stay on this Mac.</p></details>
       <div className="setup-replay"><button type="button" className="text-button" disabled={busy} onClick={() => { setSettingsOpen(false); void setPreference({ onboardingCompleted: false, sampleMode: false }); }}>Show setup</button></div>
     </section>}
 

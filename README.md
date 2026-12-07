@@ -15,6 +15,8 @@ Open **Weekly usage**, select a date range, and scan to rank projects by recorde
 
 Optional token-based usage alerts can notify you when the selected session's last-request context estimate or a project's weekly tokens pass a limit you set. They are off by default and never claim to show plan allowance. See [usage alerts](docs/usage-alerts.md).
 
+Session Lens reads compressed `.jsonl.zst` and `.jsonl.gz` rollouts as well as plain JSONL ([details](docs/compressed-archives.md)). An optional, off-by-default [Follow latest activity](docs/follow-latest.md) mode follows the most recently active session in the logs, not the foreground conversation.
+
 Open **Checkpoints** to save a baseline and compare observed token changes and compactions. See [checkpoint use and CLI commands](docs/checkpoints.md).
 
 - Search and select a session manually; Cmd+K focuses search. Selection is saved and never changed just because another session becomes active. A name you assign is a private local alias for that observed session ID, not a title read from its prompts. If there is no alias, identify sessions by model, date or ID.

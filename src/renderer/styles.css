@@ -418,3 +418,4 @@ button, input, textarea, select { max-width: 100%; }
 .alert-settings { margin-top: 14px; display: grid; gap: 8px; }
 .alert-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; align-items: end; }
 .alert-settings button { justify-self: start; }
+.follow-badge { margin: 2px 0 4px; color: var(--teal-dark); font-size: 9px; font-weight: 650; }
