@@ -60,7 +60,9 @@ test('incomplete UTF-8 JSONL record survives chunk boundaries and is ingested af
   await ingestor.scan([f.source]);
   assert.equal(ingestor.sessions.get('utf8-session')?.total, null);
   const cursor = (ingestor as any).cursors.get(path);
-  assert.equal(cursor.tail, '', 'incomplete source text is rewound instead of retained in memory');
+  const retained = Object.values(cursor).map(value => Buffer.isBuffer(value) ? value.toString('utf8') : String(value)).join('\n');
+  assert.doesNotMatch(retained, /token_count|caf/, 'incomplete source text is rewound instead of retained in memory');
+  assert.ok(cursor.anchor.length <= 64);
   assert.equal(cursor.offset, Buffer.byteLength(record('session_meta', { id: 'utf8-session' }) + '\n'));
   assert.ok([...ingestor.errors.values()].some(message => message.includes('Incomplete trailing')));
   await appendFile(path, buffer.subarray(split));
