@@ -77,6 +77,9 @@ test('weekly scan preserves a paused HUD, rejects samples and cancels without re
       row('2026-11-03T20:00:00Z','session_meta',{id:'paused-scan',cwd:'/synthetic/paused'}),
       row('2026-11-03T20:00:00Z','event_msg',{type:'token_count',thread_id:'paused-scan',info:{total_token_usage:usage(50,5),last_token_usage:usage(50,5)}}),
     ].join('\n')+'\n');
+    // Set the range: the default follows the real calendar and would leave this fixture behind.
+    await run.page.getByLabel('Usage from date').fill('2026-11-02');
+    await run.page.getByLabel('Usage through date').fill('2026-11-08');
     await expect(run.page.getByRole('button',{name:'Scan once while HUD is paused',exact:true})).toBeEnabled();
     await run.page.getByRole('button',{name:'Scan once while HUD is paused',exact:true}).click();
     await expect(run.page.getByTestId('weekly-input')).toHaveText('50');

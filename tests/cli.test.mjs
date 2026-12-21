@@ -178,3 +178,11 @@ test('rollup prints per-model and daily usage with explicit unknowns', async t =
   assert.deepEqual(JSON.parse(gap.stdout).days.map(d => [d.usage.status, d.usage.observed?.input ?? null]), [['unknown', null], ['lower_bound', 1200], ['unknown', null]]);
   assert.equal(f.run(...args, '--search', 'x').status, 2);
 });
+
+test('every packaged UI spec is in test:e2e or named here with a reason', async () => {
+  const separate = { 'install-current.spec.ts': 'needs a named app bundle', 'upgrade-current.spec.ts': 'needs a prior release',
+    'migration.spec.ts': 'shows a window', 'real.spec.ts': 'makes a paid model call' };
+  const listed = JSON.parse(await readFile(resolve('package.json'), 'utf8')).scripts['test:e2e'].match(/[\w-]+\.spec\.ts/g);
+  const specs = (await readdir(resolve('tests'))).filter(name => name.endsWith('.spec.ts'));
+  assert.deepEqual([...listed, ...Object.keys(separate)].sort(), specs.sort());
+});

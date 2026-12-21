@@ -1,6 +1,7 @@
 // Author: Ethan
 import { test, expect } from '@playwright/test';
-import { copyFile, mkdtemp, mkdir, rename, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { gzipSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,6 +26,11 @@ test('hidden prior-version upgrade and rollback preserve real prior-version cach
     const file = await addSession(source, { id: 'prior-version', model: 'gpt-6-luna', timestamp: '2026-10-22T10:00:00Z' });
     await appendTokenCount(file, 'prior-version', { total: { input: 1234, output: 200, cached: 500 },
       latest: { input: 400, output: 50, cached: 100 }, contextWindow: 1000, timestamp: '2026-10-22T10:00:01Z' });
+    // Releases through 1.4.0 ignore archives in the HUD; the current build must add this one after the upgrade.
+    const archived = await addSession(root, { id: 'archived-history', timestamp: '2026-10-21T10:00:00Z' });
+    await appendTokenCount(archived, 'archived-history', { total: { input: 700, output: 70 }, latest: { input: 700, output: 70 }, timestamp: '2026-10-21T10:00:01Z' });
+    const archive = join(source, 'archived-history.jsonl.gz'); await writeFile(archive, gzipSync(await readFile(archived)));
+    const archiveBytes = await readFile(archive);
     run = await launch(baseline);
     expect(await run.app.evaluate(({ app }) => app.getVersion())).toBe(process.env.LENS_BASELINE_VERSION || '1.0.1');
     await run.page.getByTestId('session-prior-version').click();
@@ -45,6 +51,11 @@ test('hidden prior-version upgrade and rollback preserve real prior-version cach
     await expect(run.page.getByTestId('total-input')).toHaveText('1,234');
     await expect(run.page.getByTestId('total-cached')).toHaveText('500');
     expect(state.preferences.aliases).toMatchObject(baselineVersion !== '1.0.1' ? { 'prior-version': 'Work Mac' } : {});
+    expect(state.preferences).toMatchObject({ followLatest: false, alerts: { contextPercent: null, projectWeeklyTokens: null } });
+    const firstUpgrade = run.page;
+    const archivedInput = async (page: typeof firstUpgrade) => (await page.evaluate(() => window.lens.snapshot())).sessions.find(s => s.id === 'archived-history')?.total?.input;
+    await expect.poll(() => archivedInput(firstUpgrade)).toBe(700);
+    await run.page.evaluate(() => window.lens.preferences({ alerts: { contextPercent: 90, projectWeeklyTokens: null } }));
     await run.page.evaluate(() => window.lens.preferences({ showProjectLabels: true }));
     await run.page.evaluate(() => window.lens.rescan());
     const upgradedPage=run.page;
@@ -62,6 +73,7 @@ test('hidden prior-version upgrade and rollback preserve real prior-version cach
     await expect(run.page.getByTestId('total-input')).toHaveText('1,234');
     await run.page.evaluate(() => window.lens.preferences({ theme: 'dark', compact: true }));
     const rolledBack = await run.page.evaluate(() => window.lens.snapshot());
+    expect(rolledBack.recovery).toBeUndefined();
     expect(rolledBack.preferences).toMatchObject({ theme: 'dark', compact: true, selectedId: 'prior-version' });
     if (baselineVersion !== '1.0.1') expect(rolledBack.preferences.aliases).toMatchObject({ 'prior-version': 'Work Mac' });
     await run.close(); run = undefined;
@@ -75,6 +87,9 @@ test('hidden prior-version upgrade and rollback preserve real prior-version cach
 
     run = await launch(current);
     const afterForwardUpgrade = await run.page.evaluate(() => window.lens.snapshot());
+    expect(afterForwardUpgrade.recovery).toBeUndefined();
+    expect(await archivedInput(run.page)).toBe(700);
+    expect(await readFile(archive)).toEqual(archiveBytes);
     const persistedOptIn = persistedPreferences.showProjectLabels === true;
     expect(afterForwardUpgrade.preferences.showProjectLabels).toBe(persistedOptIn);
     expect(afterForwardUpgrade.sessions.find(s => s.id === 'prior-version')?.projectLabel)

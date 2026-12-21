@@ -63,8 +63,9 @@ test('SL-11 actual Codex CLI session has the same rendered usage as its real rol
 });
 
 test('SL-12 installed Codex desktop is present; selection is manual and foreground identity is unavailable', async () => {
-  const {stdout} = await exec('osascript',['-e','tell application "System Events" to get bundle identifier of every process']);
-  expect(stdout).toContain('com.openai.codex');
+  // Launch Services answers this without an Automation permission prompt.
+  const {stdout} = await exec('lsappinfo',['find','bundleid=com.openai.codex']);
+  expect(stdout,'The Codex desktop app must be running').toContain('ASN:');
   const run = await launchLens();
   try {
     const {addSession,appendTokenCount}=await import('./helpers');
