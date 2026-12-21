@@ -19,7 +19,7 @@ The optional sample is synthetic, visibly labeled, and kept separate from sessio
 
 A compact **Scan incomplete** warning means some source data could not be read or saved. Retained values may be stale or incomplete. Use **View diagnostics** to inspect the cause. A missing-folder warning clears after a successful scan. Skipped-record diagnostics can remain until the source settings are saved again; clearing a diagnostic does not restore missing observations.
 
-Use the folder chooser to select a local directory that contains readable, uncompressed Codex `.jsonl` session files. Review the selected folder list before saving. Session Lens reads source files without changing them. If a folder is unavailable or unreadable, correct its location or permissions in Settings and rescan. Compressed archives, remote-only sessions and undocumented event formats are unsupported. Oversized records are skipped with a diagnostic.
+Use the folder chooser to select a local directory that contains readable Codex session files (`.jsonl`, `.jsonl.zst` or `.jsonl.gz`). Review the selected folder list before saving. Session Lens reads source files without changing them. If a folder is unavailable or unreadable, correct its location or permissions in Settings and rescan. Remote-only sessions and undocumented event formats are unsupported. Oversized records are skipped with a diagnostic.
 
 If a scan cannot be saved, earlier committed history stays available. Fix the storage problem and rescan. Failed or cancelled scans do not publish partial telemetry. If diagnostics report invalid stored telemetry, retain a backup as below, then use Clear telemetry to reimport readable source files.
 
