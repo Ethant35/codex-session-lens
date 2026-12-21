@@ -4,11 +4,12 @@ import { open, readdir } from 'node:fs/promises';
 import { basename, join, isAbsolute, win32 } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { Session, Usage, Provenance } from '../shared';
-import { Store } from './store';
+import { Store, type ArchiveIssue } from './store';
 import type {Observation} from './projection';
+import { LineSplitter, readRange } from './lines';
 import { decodeCompressed, isCompressed, sourcePattern, type Decoded } from './decompress';
 
-type Cursor = { offset: number; inode: number; modified: number; tail: string; tailPending:boolean; decoder: StringDecoder; line: number; id: string | null; forkedFromId:string|null; subagentHistoryStartOrdinal:number|null; identityConflict:boolean; dropping: boolean; anchor: Buffer; archive?: string; archiveLabels?: {id:string;label:string|null}[] };
+type Cursor = { offset: number; inode: number; modified: number; tailPending:boolean; line: number; id: string | null; forkedFromId:string|null; subagentHistoryStartOrdinal:number|null; identityConflict:boolean; dropping: boolean; anchor: Buffer; archive?: string; archiveLabels?: {id:string;label:string|null}[] };
 const integer = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
 const identity = (v: unknown): v is string => typeof v === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(v);
 const usage = (v: any): Usage | null => v && integer(v.input_tokens) && integer(v.output_tokens) && integer(v.cached_input_tokens) && v.cached_input_tokens <= v.input_tokens ? { input: v.input_tokens, output: v.output_tokens, cached: v.cached_input_tokens } : null;
@@ -16,8 +17,16 @@ const timestamp = (v: unknown): string | null => typeof v === 'string' && Number
 const MAX_LINE = 8 * 1024 * 1024;
 const MAX_LABEL_HEADER = 1024 * 1024;
 const SCAN_BATCH_SIZE=128;
-// Archive lines without one of these event names cannot produce an observation, so they skip JSON parsing.
-const relevant=/"(?:session_meta|turn_context|token_count|token_usage_record|compacted|context_compacted|task_started|task_complete|turn_aborted)"/;
+// Archive lines without one of these event names cannot produce an observation, so they skip decoding and JSON parsing.
+const eventNames=['session_meta','turn_context','token_count','token_usage_record','compacted','context_compacted','task_started','task_complete','turn_aborted'];
+const eventPattern=new RegExp(`"(?:${eventNames.join('|')})"`);
+// Search small latin1 windows, so a long line never becomes one large string. The overlap covers a name split across windows.
+const WINDOW=64*1024,OVERLAP=32;
+function relevant(line:Buffer){
+  for(let start=0;start<line.length;start+=WINDOW-OVERLAP)
+    if(eventPattern.test(line.toString('latin1',start,Math.min(line.length,start+WINDOW))))return true;
+  return false;
+}
 const yieldToEventLoop=()=>new Promise<void>(resolve=>setImmediate(resolve));
 class ScanWriteError extends Error { constructor(readonly cause:unknown){super('Scan write failed');} }
 
@@ -50,7 +59,12 @@ export class Ingestor {
       this.sessions.set(id,withoutLabel);
     }
   }
-  private error(key: string, message: string) { if (this.errors.size < 500) this.errors.set(key, message); }
+  /** Diagnostics raised while one archive is read. */
+  private archiveIssues:ArchiveIssue[]|null=null;
+  private error(key: string, message: string) {
+    if (this.errors.size < 500) this.errors.set(key, message);
+    if (this.archiveIssues && this.archiveIssues.length < 100 && !this.archiveIssues.some(issue => issue[0] === key)) this.archiveIssues.push([key, message]);
+  }
   scan(roots: string[]): Promise<void> {
     if (this.stopped) return Promise.resolve();
     if (this.running) return this.running;
@@ -159,36 +173,30 @@ export class Ingestor {
         rewritten = bytesRead !== sample.length || !sample.equals(cursor.anchor);
     }
     if (rewritten || !cursor || cursor.inode !== info.ino || info.size < cursor.offset || (info.size === cursor.offset && info.mtimeMs !== cursor.modified)) {
-      cursor = { offset: 0, inode: info.ino, modified: info.mtimeMs, tail: '', tailPending:false, decoder: new StringDecoder('utf8'), line: 0, id: null, forkedFromId:null, subagentHistoryStartOrdinal:null, identityConflict:false, dropping: false, anchor: Buffer.alloc(0) };
+      cursor = { offset: 0, inode: info.ino, modified: info.mtimeMs, tailPending:false, line: 0, id: null, forkedFromId:null, subagentHistoryStartOrdinal:null, identityConflict:false, dropping: false, anchor: Buffer.alloc(0) };
       this.cursors.set(path, cursor);
     }
     if (info.size === cursor.offset) return labelUpdates(cursor);
-    const stream = file.createReadStream({ start: cursor.offset, end: info.size - 1, highWaterMark: 64 * 1024, autoClose:false });
-    for await (const chunk of stream) {
+    const lines=new LineSplitter(MAX_LINE,cursor.dropping);
+    for await (const chunk of readRange(file,cursor.offset,info.size)) {
       if (this.stopped) break;
-      cursor.offset += (chunk as Buffer).length;
-      cursor.anchor = Buffer.concat([cursor.anchor, chunk as Buffer]).subarray(-64);
-      cursor.tail += cursor.decoder.write(chunk as Buffer);
-      let newline: number;
-      while ((newline = cursor.tail.indexOf('\n')) >= 0) {
-        const line = cursor.tail.slice(0, newline); cursor.tail = cursor.tail.slice(newline + 1); cursor.line++;
-        if (!cursor.dropping) {
-          if (Buffer.byteLength(line, 'utf8') > MAX_LINE) this.error(`large:${path}`, 'Oversized record skipped.');
-          else if (line.trim()) this.consume(path, cursor, line);
-        }
-        cursor.dropping = false;
+      cursor.offset += chunk.length;
+      // Copy: the chunk is a view of a reused buffer.
+      cursor.anchor = chunk.length>=64?Buffer.from(chunk.subarray(-64)):Buffer.concat([cursor.anchor, chunk]).subarray(-64);
+      for(const bytes of lines.push(chunk)){
+        cursor.line++;
+        if(bytes===null)this.error(`large:${path}`, 'Oversized record skipped.');
+        else{const line=bytes.toString('utf8');if(line.trim())this.consume(path,cursor,line);}
         if(this.batch.length>=SCAN_BATCH_SIZE)await this.flushBatch();
         if(this.stopped)break;
       }
-      if (Buffer.byteLength(cursor.tail, 'utf8') > MAX_LINE) { cursor.tail = ''; cursor.dropping = true; this.error(`large:${path}`, 'Oversized record skipped.'); }
     }
     cursor.modified = info.mtimeMs;
-    const decoderState=cursor.decoder as unknown as {lastNeed?:number;lastTotal?:number};
-    const undecodedBytes=decoderState.lastNeed?Math.max(0,(decoderState.lastTotal??0)-decoderState.lastNeed):0;
-    const pendingBytes=Buffer.byteLength(cursor.tail,'utf8')+undecodedBytes;
-    cursor.tailPending=pendingBytes>0&&!cursor.dropping;
+    cursor.dropping=lines.dropping;
+    if(cursor.dropping)this.error(`large:${path}`, 'Oversized record skipped.');
+    cursor.tailPending=lines.pending>0;
     if(cursor.tailPending){
-      cursor.offset-=pendingBytes;cursor.tail='';cursor.decoder=new StringDecoder('utf8');
+      cursor.offset-=lines.pending;
       const length=Math.min(64,cursor.offset),sample=Buffer.alloc(length);
       const {bytesRead}=await file.read(sample,0,length,cursor.offset-length);
       cursor.anchor=sample.subarray(0,bytesRead);
@@ -211,8 +219,9 @@ export class Ingestor {
       const saved=this.store.archive(path);
       if(saved?.signature!==signature&&this.failedArchives.get(path)===signature)throw new Error('Archive previously failed to decode');
       if(saved?.signature===signature){
+        for(const [key,message] of saved.issues)this.error(key,message);
         // Already ingested and committed in an earlier run. Read only the header for optional labels.
-        const cursor:Cursor={offset:0,inode:info.ino,modified:info.mtimeMs,tail:'',tailPending:false,decoder:new StringDecoder('utf8'),line:0,id:saved.session,forkedFromId:null,subagentHistoryStartOrdinal:null,identityConflict:saved.session===null,dropping:false,anchor:Buffer.alloc(0),archive:signature,archiveLabels:[]};
+        const cursor:Cursor={offset:0,inode:info.ino,modified:info.mtimeMs,tailPending:false,line:0,id:saved.session,forkedFromId:null,subagentHistoryStartOrdinal:null,identityConflict:saved.session===null,dropping:false,anchor:Buffer.alloc(0),archive:signature,archiveLabels:[]};
         if(this.projectLabelsEnabled()){
           const header=await this.archiveHeader(file,path);const candidate=header===null?null:this.parseProjectHeader(header);
           if(candidate)cursor.archiveLabels=[{id:candidate.id,label:candidate.id===saved.session?candidate.label:null}];
@@ -222,49 +231,41 @@ export class Ingestor {
       }
       const previousId=previous?.id??null;
       this.cursors.delete(path);
-      const cursor:Cursor={offset:0,inode:info.ino,modified:info.mtimeMs,tail:'',tailPending:false,decoder:new StringDecoder('utf8'),line:0,id:null,forkedFromId:null,subagentHistoryStartOrdinal:null,identityConflict:false,dropping:false,anchor:Buffer.alloc(0)};
+      const cursor:Cursor={offset:0,inode:info.ino,modified:info.mtimeMs,tailPending:false,line:0,id:null,forkedFromId:null,subagentHistoryStartOrdinal:null,identityConflict:false,dropping:false,anchor:Buffer.alloc(0)};
       let header:string|null=null;
-      const take=(line:string)=>{
+      const take=(bytes:Buffer|null)=>{
         cursor.line++;
-        if(!cursor.dropping){if(cursor.line===1&&Buffer.byteLength(line,'utf8')<=MAX_LABEL_HEADER)header=line;if(relevant.test(line))this.consume(path,cursor,line);}
-        cursor.dropping=false;
+        if(bytes===null){this.error(`large:${path}`,'Oversized record skipped.');return;}
+        if(cursor.line===1&&bytes.length<=MAX_LABEL_HEADER)header=bytes.toString('utf8');
+        if(relevant(bytes))this.consume(path,cursor,bytes.toString('utf8'));
       };
+      this.archiveIssues=[];
       decoded=decodeCompressed(file,path);
-      // Split on newline bytes. 0x0A never occurs inside a UTF-8 sequence, so each
-      // line decodes on its own and work stays linear even for very long records.
-      let parts:Buffer[]=[];let size=0;
-      const finishLine=()=>{const line=cursor.dropping?'':Buffer.concat(parts,size).toString('utf8');parts=[];size=0;take(line);};
+      const lines=new LineSplitter(MAX_LINE);
       for await(const chunk of decoded.stream){
         if(this.stopped)return [];
-        const data=chunk as Buffer;cursor.offset+=data.length;let start=0;
-        for(;;){
-          const newline=data.indexOf(10,start);const end=newline<0?data.length:newline;
-          if(!cursor.dropping&&end>start){
-            size+=end-start;
-            if(size>MAX_LINE){parts=[];size=0;cursor.dropping=true;this.error(`large:${path}`,'Oversized record skipped.');}
-            else parts.push(data.subarray(start,end));
-          }
-          if(newline<0)break;
-          finishLine();start=newline+1;
+        cursor.offset+=(chunk as Buffer).length;
+        for(const bytes of lines.push(chunk as Buffer)){
+          take(bytes);
           if(this.batch.length>=SCAN_BATCH_SIZE)await this.flushBatch();
           if(this.stopped)return [];
         }
       }
       await decoded.done;
       // A complete archive has no later append: an unterminated last line is its final record.
-      if(size||cursor.dropping)finishLine();
+      const last=lines.finish();if(last!==undefined)take(last);
       const candidate=header===null?null:this.parseProjectHeader(header);
       const labels:{id:string;label:string|null}[]=[];
       if(previousId&&(!candidate||candidate.id!==previousId))labels.push({id:previousId,label:null});
       if(candidate)labels.push({id:candidate.id,label:!cursor.identityConflict&&cursor.id===candidate.id?candidate.label:null});
-      this.store.stageArchive(path,signature,cursor.identityConflict?null:cursor.id);
+      this.store.stageArchive(path,signature,cursor.identityConflict?null:cursor.id,this.archiveIssues??[]);
       cursor.archive=signature;cursor.archiveLabels=this.projectLabelsEnabled()?labels:[];this.cursors.set(path,cursor);
       this.failedArchives.delete(path);this.errors.delete(`read:${path}`);
       return this.projectLabelsEnabled()?labels:[];
     }catch(error){
       if(!(error instanceof ScanWriteError)&&!this.stopped&&signature)this.failedArchives.set(path,signature);
       throw error;
-    }finally{decoded?.stop();await file.close();}
+    }finally{this.archiveIssues=null;decoded?.stop();await file.close();}
   }
   private async archiveHeader(file:Awaited<ReturnType<typeof open>>,path:string):Promise<string|null>{
     const decoded=decodeCompressed(file,path);let text='';const decoder=new StringDecoder('utf8');
@@ -339,7 +340,7 @@ export class Ingestor {
     const time = timestamp(row.timestamp);
     if (!time) return;
     const kind = row.type === 'event_msg' ? p.type : row.type;
-    if (!['session_meta','turn_context','token_count','token_usage_record','context_compacted','compacted','task_started','task_complete','turn_aborted'].includes(kind)) return;
+    if (!eventNames.includes(kind)) return;
     const key = createHash('sha256').update(cursor.id).update(line).digest('hex');
     const prov:Provenance={file:basename(path),line:cursor.line,event:kind,timestamp:time};
     const o:Observation={key,session:cursor.id,provenance:prov};

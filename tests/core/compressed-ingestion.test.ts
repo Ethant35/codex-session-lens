@@ -121,3 +121,23 @@ test('a cancelled archive read is not recorded as ingested', async t => {
   const ingestor = new Ingestor(f.store); const running = ingestor.scan([f.source]); ingestor.stop(); await running.catch(() => undefined);
   assert.equal(f.store.archive(archive), null);
 });
+
+test('a restart that skips an archive still reports records it could not read', async t => {
+  const f = await fixture(t);
+  const huge = record('event_msg', { type: 'agent_message', message: 'x'.repeat(8 * 1024 * 1024 + 10) }, 3);
+  await writeFile(join(f.source, 'big.jsonl.gz'), gzipSync(rollout('arch-issue', [huge, '{"type":"token_count" broken'])));
+  const first = new Ingestor(f.store); await first.scan([f.source]);
+  assert.deepEqual([...first.errors.values()].sort(), ['Malformed JSON record skipped.', 'Oversized record skipped.']);
+  const second = new Ingestor(f.store); await second.scan([f.source]);
+  assert.deepEqual([...second.errors].sort(), [...first.errors].sort());
+  assert.equal(f.store.incompleteCoverage(), true, 'coverage stays incomplete after a restart');
+});
+
+test('an event name is found wherever it falls in a long archive record', async t => {
+  const f = await fixture(t);
+  // Sweep the name across the 64 KiB search-window edge. The large field precedes the event type.
+  const rows = Array.from({ length: 60 }, (_, i) => JSON.stringify({ timestamp: `2026-10-22T11:00:${String(i).padStart(2, '0')}.000Z`, pad: 'p'.repeat(65_440 + i), type: 'compacted', payload: {} }));
+  await writeFile(join(f.source, 'edge.jsonl.gz'), gzipSync(rollout('arch-edge', rows)));
+  const ingestor = new Ingestor(f.store); await ingestor.scan([f.source]);
+  assert.equal(ingestor.sessions.get('arch-edge')?.compactions.length, 60);
+});

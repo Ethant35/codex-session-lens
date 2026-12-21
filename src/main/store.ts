@@ -62,6 +62,9 @@ function parseObservation(text:string):Observation{
   return value as unknown as Observation;
 }
 
+/** Diagnostic key and message, kept so a restart that skips an archive still reports what was not read. */
+export type ArchiveIssue=[key:string,message:string];
+
 export class Store {
   private db: DatabaseSync;
   private closed = false;
@@ -79,6 +82,9 @@ export class Store {
     this.db = new DatabaseSync(path);
     try {
     chmodSync(path, 0o600);
+    // Unreleased builds kept no archive diagnostics. Dropping their table only makes each archive read once more.
+    const columns=this.db.prepare('PRAGMA table_info(archives)').all() as {name:string}[];
+    if(columns.length&&!columns.some(column=>column.name==='issues'))this.db.exec('DROP TABLE archives');
     this.db.exec(`PRAGMA journal_mode=DELETE; PRAGMA secure_delete=ON; PRAGMA temp_store=FILE; PRAGMA cache_size=-8192; PRAGMA temp.cache_size=-2048;
       CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY);
@@ -86,7 +92,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS observations(id TEXT PRIMARY KEY, session TEXT NOT NULL, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS project_labels(id TEXT PRIMARY KEY, label TEXT NOT NULL CHECK(length(label)<=64));
       CREATE TABLE IF NOT EXISTS checkpoints(id TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS archives(path TEXT PRIMARY KEY, signature TEXT NOT NULL, session TEXT);
+      CREATE TABLE IF NOT EXISTS archives(path TEXT PRIMARY KEY, signature TEXT NOT NULL, session TEXT, issues TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS observations_projection_v2 ON observations(session, CASE WHEN json_valid(value) THEN json_extract(value,'$.provenance.timestamp') ELSE '' END COLLATE BINARY, id COLLATE BINARY);
       DROP INDEX IF EXISTS observations_session;
       DROP INDEX IF EXISTS observations_projection;
@@ -163,17 +169,19 @@ export class Store {
   }
   checkpoints(): Checkpoint[] { return structuredClone(this.checkpointCache); }
   /** A fully ingested compressed archive, or null. The session is null when its identity was invalid or conflicting. */
-  archive(path:string):{signature:string;session:string|null}|null{
-    const row=this.db.prepare('SELECT signature,session FROM archives WHERE path=?').get(path) as {signature:unknown;session:unknown}|undefined;
+  archive(path:string):{signature:string;session:string|null;issues:ArchiveIssue[]}|null{
+    const row=this.db.prepare('SELECT signature,session,issues FROM archives WHERE path=?').get(path) as {signature:unknown;session:unknown;issues:string}|undefined;
     if(!row)return null;
-    if(typeof row.signature!=='string'||!(row.session===null||isIdentity(row.session)))throw new SyntaxError('Invalid cached archive');
-    return {signature:row.signature,session:row.session as string|null};
+    let issues:unknown;try{issues=JSON.parse(row.issues);}catch{throw new SyntaxError('Invalid cached archive');}
+    if(typeof row.signature!=='string'||!(row.session===null||isIdentity(row.session))||!Array.isArray(issues)||
+      !issues.every(issue=>Array.isArray(issue)&&issue.length===2&&issue.every(text=>typeof text==='string'&&text.length<=8192)))throw new SyntaxError('Invalid cached archive');
+    return {signature:row.signature,session:row.session as string|null,issues:issues as ArchiveIssue[]};
   }
   /** Record a fully read archive in the active scan, so it commits or rolls back with its observations. */
-  stageArchive(path:string,signature:string,session:string|null){
+  stageArchive(path:string,signature:string,session:string|null,issues:ArchiveIssue[]=[]){
     if(!this.scanOpen)throw new Error('No scan transaction is open');
     if(session!==null&&!isIdentity(session))throw new Error('Invalid archive session');
-    this.db.prepare('INSERT OR REPLACE INTO archives VALUES(?,?,?)').run(path,signature,session);
+    this.db.prepare('INSERT OR REPLACE INTO archives VALUES(?,?,?,?)').run(path,signature,session,JSON.stringify(issues));
   }
   incompleteCoverage(): boolean { return this.coverageIncomplete; }
   stageCoverage(incomplete: boolean) {
