@@ -17,7 +17,7 @@ const ctx = (used: number, limit = 1000) => ({ used, limit, percent: 100 * used 
 const week = { start: '2026-11-30', end: '2026-12-06' };
 const usage = (input: number, output: number) => ({ input, output, cached: 0 });
 function report(projects: { id: string; tokens: number; gaps?: string[] }[], gaps: string[] = [], start = week.start): WeeklyReport {
-  return { startDate: start, endDate: start === week.start ? week.end : '2026-12-13', timeZone: 'UTC', scannedAt: '2026-12-01T00:00:00Z', totals: usage(0, 0), gaps,
+  return { startDate: start, endDate: start === week.start ? week.end : '2026-12-13', timeZone: 'UTC', scannedAt: '2026-12-01T00:00:00Z', totals: usage(0, 0), gaps, rollup: { complete: true, idleDaysOmitted: false, models: [], days: [] },
     coverage: { files: 1, plainFiles: 1, compressedFiles: 0, duplicateObservations: 0, skippedRecords: 0, inheritedRecords: 0, sessions: projects.length },
     projects: projects.map(p => ({ id: p.id, label: `label-${p.id}`, totals: usage(p.tokens - 10, 10), sessions: [{ id: `s-${p.id}`, parentId: null, projectId: p.id, projectLabel: p.id,
       totals: usage(p.tokens - 10, 10), descendantTotals: usage(0, 0), firstActivity: null, lastActivity: null, observations: 1, gaps: p.gaps ?? [] }] })) };

@@ -146,3 +146,35 @@ test('weekly --export csv and json mark unknown values and reject other formats'
   assert.equal(f.run(...args, '--export', 'xml').status, 2);
   assert.equal(await readFile(f.path, 'utf8'), fixture);
 });
+
+test('sessions filters by search, model and date, live or from a saved cache, and keeps unknown totals null', async t => {
+  const f = await setup(t), cache = join(f.root, 'cache');
+  await writeFile(join(f.source, 'bare.jsonl'), JSON.stringify({ type: 'session_meta', timestamp: '2026-10-24T09:00:00Z', payload: { id: 'bare-session' } }) + '\n');
+  const ids = result => { assert.equal(result.status, 0, result.stderr); return JSON.parse(result.stdout).sessions.map(s => s.id); };
+  assert.deepEqual(ids(f.run('sessions', '--source', f.source, '--cache', cache, '--timezone', 'UTC')), ['bare-session', 'cli-session']);
+  const saved = (...args) => ids(f.run('sessions', '--cache', cache, '--timezone', 'UTC', ...args));
+  assert.deepEqual(saved('--search', 'luna cli'), ['cli-session']);
+  assert.deepEqual(saved('--model', 'gpt-6-luna'), ['cli-session']);
+  assert.deepEqual(saved('--start', '2026-10-23'), ['bare-session']);
+  assert.deepEqual(saved('--end', '2026-10-22'), ['cli-session']);
+  const unknown = JSON.parse(f.run('sessions', '--cache', cache, '--model', 'unknown').stdout);
+  assert.deepEqual([unknown.matched, unknown.total, unknown.sessions[0].total], [1, 2, null]);
+  for (const bad of [[], ['--cache', cache, '--start', '2026-02-30'], ['--cache', cache, '--start', '2026-10-23', '--end', '2026-10-22'], ['--cache', cache, '--timezone', 'Nowhere/X'], ['--cache', cache, '--name', 'x']])
+    assert.equal(f.run('sessions', ...bad).status, 2, bad.join(' '));
+  assert.equal(f.run('scan', '--source', f.source, '--model', 'x').status, 2);
+  assert.equal(await readFile(f.path, 'utf8'), fixture);
+});
+
+test('rollup prints per-model and daily usage with explicit unknowns', async t => {
+  const f = await setup(t);
+  const args = ['rollup', '--source', f.source, '--start', '2026-10-21', '--end', '2026-10-23', '--timezone', 'UTC'];
+  const clean = f.run(...args); assert.equal(clean.status, 2, 'the fixture has no project folder, which is reported');
+  const report = JSON.parse(clean.stdout);
+  assert.equal(report.complete, true, 'a missing project folder does not make token counts incomplete');
+  assert.deepEqual(report.models, [{ model: 'gpt-6-luna', usage: { status: 'complete', observed: { input: 1200, output: 300, cached: 500 } } }]);
+  assert.deepEqual(report.days.map(d => [d.date, d.usage.observed.input]), [['2026-10-21', 0], ['2026-10-22', 1200], ['2026-10-23', 0]]);
+  await writeFile(join(f.source, 'broken.jsonl.gz'), 'not gzip');
+  const gap = f.run(...args, '--model', 'gpt-6-luna'); assert.equal(gap.status, 2);
+  assert.deepEqual(JSON.parse(gap.stdout).days.map(d => [d.usage.status, d.usage.observed?.input ?? null]), [['unknown', null], ['lower_bound', 1200], ['unknown', null]]);
+  assert.equal(f.run(...args, '--search', 'x').status, 2);
+});

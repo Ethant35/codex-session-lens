@@ -3,10 +3,11 @@
 // Unknown values are never written as zero: JSON uses null with a status, and
 // CSV uses the literal "unknown". Cells that do not apply are left empty.
 import type { Usage } from './shared';
+import type { UsageValue } from './rollup';
 import type { WeeklyReport, WeeklySession } from './weekly-types';
 
-export type UsageStatus = 'complete' | 'lower_bound' | 'unknown';
-export interface ExportUsage { status: UsageStatus; observed: Usage | null }
+export type { UsageStatus } from './rollup';
+export type ExportUsage = UsageValue;
 export interface ExportSession {
   id: string; parentId: string | null; role: 'root' | 'child'; parentInReport: boolean | null;
   own: ExportUsage; descendants: ExportUsage;

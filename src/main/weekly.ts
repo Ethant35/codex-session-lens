@@ -6,17 +6,21 @@ import { createHash } from 'node:crypto';
 import { decodeCompressed, sourcePattern, type Decoded } from './decompress';
 import { StringDecoder } from 'node:string_decoder';
 import type { Usage } from '../shared';
+import { RollupBuilder } from '../rollup';
 import type { WeeklyOptions, WeeklyReport, WeeklySession } from '../weekly-types';
 
-type Event = { time: string; total: Usage | null; latest: Usage | null; key: string; response: string | null; kind: string; ordinal: number | null };
+type Event = { time: string; total: Usage | null; latest: Usage | null; key: string; response: string | null; kind: string; ordinal: number | null; model: string | null };
 type Run = { id: string; parent: string | null; project: string | null; label: string; events: Map<string, Event>; gaps: Set<string> };
 const zero = (): Usage => ({input:0,output:0,cached:0});
 const add = (a:Usage,b:Usage) => { if(!['input','output','cached'].every(k=>Number.isSafeInteger(a[k as keyof Usage]+b[k as keyof Usage])))throw new Error('Usage totals exceed the safe integer range.');a.input+=b.input;a.output+=b.output;a.cached+=b.cached; };
 const validId=(v:unknown):v is string=>typeof v==='string'&&/^[a-zA-Z0-9_-]{1,128}$/.test(v);
+const modelName=(v:unknown):string|null=>typeof v==='string'&&/^[a-zA-Z0-9._:/-]{1,120}$/.test(v)?v:null;
 const integer=(v:unknown):v is number=>Number.isSafeInteger(v)&&(v as number)>=0;
 const usage=(v:any):Usage|null=>v&&integer(v.input_tokens)&&integer(v.output_tokens)&&integer(v.cached_input_tokens)&&v.cached_input_tokens<=v.input_tokens?{input:v.input_tokens,output:v.output_tokens,cached:v.cached_input_tokens}:null;
 const equal=(a:Usage,b:Usage)=>a.input===b.input&&a.output===b.output&&a.cached===b.cached;
 const difference=(a:Usage,b:Usage):Usage|null=>a.input>=b.input&&a.output>=b.output&&a.cached>=b.cached?{input:a.input-b.input,output:a.output-b.output,cached:a.cached-b.cached}:null;
+// These say who usage belongs to, not whether any is missing, so they do not affect per-model or daily totals.
+const attributionGaps=new Set(['Project metadata is missing.','Conflicting project metadata.','Conflicting parent metadata.','Parent session is absent from scanned sources.']);
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
 function project(value:unknown):{id:string;label:string}|null {
   if(typeof value!=='string'||value.length>4096||!isAbsolute(value)||/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(value))return null;
@@ -38,7 +42,7 @@ export async function scanWeekly(roots:string[],startDate:string,endDate:string,
   for(const root of roots)await walk(root);
   for(const path of [...files].sort()){
     abort();coverage.files++;const compressed=/\.(zst|gz)$/.test(path);compressed?coverage.compressedFiles++:coverage.plainFiles++;
-    let id:string|null=null;let parent:string|null=null;let startOrdinal:number|null=null;let inheritedParent:string|null=null;let conflict=false;
+    let id:string|null=null;let parent:string|null=null;let startOrdinal:number|null=null;let inheritedParent:string|null=null;let conflict=false;let model:string|null=null;
     let file:any;let stream:any;let decoded:Decoded|undefined;
     const stop=()=>{decoded?decoded.stop():stream?.destroy();};
     try{
@@ -50,7 +54,7 @@ export async function scanWeekly(roots:string[],startDate:string,endDate:string,
       function consume(line:string){
         if(!line.trim())return;
         // Parse only metadata and usage records; prompt text is never retained.
-        if(!line.includes('"session_meta"')&&!line.includes('"token_count"')&&!line.includes('"token_usage_record"'))return;
+        if(!line.includes('"session_meta"')&&!line.includes('"token_count"')&&!line.includes('"token_usage_record"')&&!line.includes('"turn_context"'))return;
         let row:any;try{row=JSON.parse(line);}catch{coverage.skippedRecords++;gaps.add('Malformed telemetry records were skipped.');return;}
         const p=row?.payload;if(!p||typeof p!=='object'||conflict)return;
         const ordinal=integer(row.ordinal)?row.ordinal:null;
@@ -68,15 +72,17 @@ export async function scanWeekly(roots:string[],startDate:string,endDate:string,
         }
         if(!id||!runs.has(id)){gaps.add('Usage without a valid session header was withheld.');return;}
         if(startOrdinal!==null){if(ordinal===null){coverage.skippedRecords++;runs.get(id)!.gaps.add('Child record lacks the ordinal needed to separate inherited history.');return;}if(ordinal<startOrdinal){coverage.inheritedRecords++;return;}}
+        if(row.type==='turn_context'){model=modelName(p.model);return;}
         const kind=row.type==='event_msg'?p.type:row.type;if(kind!=='token_count'&&kind!=='token_usage_record')return;
         if(p.thread_id!==undefined&&p.thread_id!==id){coverage.skippedRecords++;runs.get(id)!.gaps.add('Usage record identity mismatch.');return;}
         const ms=Date.parse(row.timestamp);if(!Number.isFinite(ms)){coverage.skippedRecords++;runs.get(id)!.gaps.add('Usage record has no valid time.');gaps.add('Untimed usage records were withheld.');return;}
         const total=usage(kind==='token_count'?p.info?.total_token_usage:p.thread_token_usage),latest=usage(kind==='token_count'?p.info?.last_token_usage:p.usage);
         if(!total&&!latest){if(kind==='token_usage_record'||p.info){coverage.skippedRecords++;runs.get(id)!.gaps.add('Invalid usage fields were skipped.');gaps.add('Invalid usage records were withheld.');}return;}
         const time=new Date(ms).toISOString();const key=JSON.stringify([kind,typeof p.response_id==='string'?p.response_id:null,time,total,latest]);const run=runs.get(id)!;
-        if(run.events.has(key)){coverage.duplicateObservations++;return;}
+        const eventModel=modelName(p.model)??model;const known=run.events.get(key);
+        if(known){coverage.duplicateObservations++;if(known.model===null)known.model=eventModel;else if(eventModel!==null&&eventModel!==known.model){known.model=null;run.gaps.add('Copies of one usage record name different models.');}return;}
         if(eventCount>=1000000){gaps.add('Observation limit reached; totals are incomplete.');coverage.skippedRecords++;return;}
-        eventCount++;run.events.set(key,{time,total,latest,key,response:typeof p.response_id==='string'?p.response_id:null,kind,ordinal});
+        eventCount++;run.events.set(key,{time,total,latest,key,response:typeof p.response_id==='string'?p.response_id:null,kind,ordinal,model:eventModel});
       }
       function frame(text:string,final=false){let offset=0;for(;;){const newline=text.indexOf('\n',offset);const piece=newline<0?text.slice(offset):text.slice(offset,newline);if(!dropping){lineBytes+=Buffer.byteLength(piece);if(lineBytes>8*1024*1024){parts=[];dropping=true;}else parts.push(piece);}if(newline<0){if(final&&(lineBytes||dropping)){if(!dropping)consume(parts.join(''));else{coverage.skippedRecords++;gaps.add('Oversized telemetry records were skipped.');}}break;}if(!dropping)consume(parts.join(''));else{coverage.skippedRecords++;gaps.add('Oversized telemetry records were skipped.');}parts=[];lineBytes=0;dropping=false;offset=newline+1;}}
       for await(const chunk of stream){abort();frame(decoder.write(chunk));await new Promise<void>(r=>setImmediate(r));}
@@ -88,7 +94,7 @@ export async function scanWeekly(roots:string[],startDate:string,endDate:string,
     options.onProgress?.(coverage.files);
   }
   abort();
-  const result:WeeklySession[]=[];
+  const result:WeeklySession[]=[];const rollup=new RollupBuilder();const inRange=(day:string)=>day>=startDate&&day<=endDate;
   for(const run of runs.values()){
     const parentRun=run.parent?runs.get(run.parent):undefined;
     // Legacy forks without ordinal boundaries can repeat parent observations.
@@ -96,7 +102,7 @@ export async function scanWeekly(roots:string[],startDate:string,endDate:string,
     const responses=new Map<string,Event>();const conflictingResponses=new Set<string>();for(const e of raw)if(e.kind==='token_usage_record'&&e.response){const old=responses.get(e.response);if(old&&JSON.stringify(old.latest)!==JSON.stringify(e.latest))conflictingResponses.add(e.response);else responses.set(e.response,e);}
     if(conflictingResponses.size)run.gaps.add('Conflicting usage for one response was withheld.');
     const seenResponses=new Set<string>();const events=raw.filter(e=>{
-      if(e.kind==='token_usage_record'&&e.response){if(conflictingResponses.has(e.response))return false;if(seenResponses.has(e.response)){coverage.duplicateObservations++;return false;}seenResponses.add(e.response);}
+      if(e.kind==='token_usage_record'&&e.response){if(conflictingResponses.has(e.response)){const day=dateKey(formatter,e.time);if(inRange(day))rollup.add(day,e.model,null);return false;}if(seenResponses.has(e.response)){coverage.duplicateObservations++;return false;}seenResponses.add(e.response);}
       return true;
     });
     const modern=events.filter(e=>e.kind==='token_usage_record');const byOrdinal=modern.filter(e=>e.ordinal!==null).sort((a,b)=>a.ordinal!-b.ordinal!);const pairedModern=new Set<Event>();const pairedSnapshots=new Set<string>();
@@ -113,13 +119,13 @@ export async function scanWeekly(roots:string[],startDate:string,endDate:string,
     let previous:Event|null=null;let lastLegacyOnly:Event|null=null;const legacySinceTotal=zero();const modernSinceLegacy=zero();const totals=zero();let first:string|null=null,last:string|null=null,observations=0;let relevant=false;
     const conflicts=new Set<string>();const atTime=new Map<string,Usage>();for(const e of events){if(e.kind==='token_count'&&e.total){const old=atTime.get(e.time);if(old&&!equal(old,e.total))conflicts.add(e.time);else atTime.set(e.time,e.total);}}
     for(const e of events){
-      const day=dateKey(formatter,e.time);if(day>=startDate&&day<=endDate)relevant=true;let delta:Usage|null=null;
+      const day=dateKey(formatter,e.time);if(inRange(day))relevant=true;let delta:Usage|null=null;const before=previous;
       if(e.kind==='token_usage_record'){
         delta=e.latest;
         if(!delta)run.gaps.add('A detailed response has no valid per-request usage; it was withheld.');
         else add(modernSinceLegacy,delta);
       }else{
-        if(conflicts.has(e.time)){run.gaps.add('Conflicting cumulative snapshots at the same time were withheld.');previous=null;continue;}
+        if(conflicts.has(e.time)){run.gaps.add('Conflicting cumulative snapshots at the same time were withheld.');if(inRange(day))rollup.add(day,e.model,null);previous=null;continue;}
         if(pairedSnapshots.has(e.key)){if(e.total)previous=e;modernSinceLegacy.input=0;modernSinceLegacy.output=0;modernSinceLegacy.cached=0;legacySinceTotal.input=0;legacySinceTotal.output=0;legacySinceTotal.cached=0;continue;}
         if(e.total){
           if(previous?.total){delta=difference(e.total,previous.total);if(!delta){run.gaps.add('Cumulative counters decreased; used the last request where available.');delta=e.latest;}
@@ -134,7 +140,15 @@ export async function scanWeekly(roots:string[],startDate:string,endDate:string,
         if(e.total)previous=e;
       }
       if(delta&&delta.cached>delta.input){run.gaps.add('Invalid cached-input delta was withheld.');delta=null;}
-      if(day>=startDate&&day<=endDate&&delta){add(totals,delta);first??=e.time;last=e.time;observations++;}
+      if(inRange(day)){
+        if(delta){add(totals,delta);first??=e.time;last=e.time;observations++;}
+        // A cumulative change can include requests before this one. When the model
+        // or day changed since the prior snapshot, only the last request is known.
+        const prior=e.kind==='token_count'&&e.total?before:null;const priorDay=prior?dateKey(formatter,prior.time):day,priorModel=prior?prior.model:e.model;
+        const rest=delta&&(priorDay!==day||priorModel!==e.model)?e.latest?difference(delta,e.latest):delta:null;
+        if(delta&&rest&&(rest.input||rest.output||rest.cached)){if(e.latest)rollup.add(day,e.model,e.latest);rollup.add(priorDay===day?day:null,priorModel===e.model?e.model:null,rest);}
+        else rollup.add(day,e.model,delta);
+      }else if(day>endDate&&delta&&before&&inRange(dateKey(formatter,before.time))&&e.kind==='token_count'&&(delta.input||delta.output||delta.cached)&&(!e.latest||!equal(delta,e.latest)))run.gaps.add('A cumulative delta spans the end of the date range; some of it may belong to this range.');
     }
     if(relevant){let projectId=run.project,projectLabel=run.label;const seen=new Set<string>([run.id]);let ancestor=parentRun;while(!projectId&&ancestor&&!seen.has(ancestor.id)){seen.add(ancestor.id);projectId=ancestor.project;projectLabel=ancestor.label;ancestor=ancestor.parent?runs.get(ancestor.parent):undefined;}
       if(!projectId){projectId='unknown';projectLabel='Unknown project';run.gaps.add('Project metadata is missing.');}
@@ -145,7 +159,7 @@ export async function scanWeekly(roots:string[],startDate:string,endDate:string,
   const included=new Set(result.map(s=>s.id));for(let i=0;i<result.length;i++){const child=result[i];if(child.parentId&&!included.has(child.parentId)){const parent=runs.get(child.parentId);if(parent){included.add(parent.id);result.push({id:parent.id,parentId:parent.parent,projectId:parent.project??child.projectId,projectLabel:parent.project?parent.label:child.projectLabel,totals:zero(),descendantTotals:zero(),firstActivity:null,lastActivity:null,observations:0,gaps:[]});}}}
   const byId=new Map(result.map(s=>[s.id,s]));for(const s of result){const seen=new Set([s.id]);let p=s.parentId;while(p&&!seen.has(p)){seen.add(p);const ancestor=byId.get(p);if(!ancestor)break;add(ancestor.descendantTotals,s.totals);p=ancestor.parentId;}}
   const projects=new Map<string,WeeklyReport['projects'][number]>();const totals=zero();for(const s of result){add(totals,s.totals);let p=projects.get(s.projectId);if(!p){p={id:s.projectId,label:s.projectLabel,totals:zero(),sessions:[]};projects.set(s.projectId,p);}add(p.totals,s.totals);p.sessions.push(s);}
-  coverage.sessions=result.length;if(result.some(s=>s.gaps.length))gaps.add('Some sessions have accounting or attribution gaps; inspect session details.');
+  coverage.sessions=result.length;const usageComplete=gaps.size===0&&result.every(s=>s.gaps.every(gap=>attributionGaps.has(gap)));if(result.some(s=>s.gaps.length))gaps.add('Some sessions have accounting or attribution gaps; inspect session details.');
   for(const p of projects.values())p.sessions.sort((a,b)=>(b.totals.input+b.totals.output)-(a.totals.input+a.totals.output));
-  return {startDate,endDate,timeZone,scannedAt:new Date().toISOString(),totals,projects:[...projects.values()].sort((a,b)=>(b.totals.input+b.totals.output)-(a.totals.input+a.totals.output)),gaps:[...gaps],coverage};
+  return {startDate,endDate,timeZone,scannedAt:new Date().toISOString(),totals,projects:[...projects.values()].sort((a,b)=>(b.totals.input+b.totals.output)-(a.totals.input+a.totals.output)),gaps:[...gaps],coverage,rollup:rollup.build(startDate,endDate,usageComplete)};
 }

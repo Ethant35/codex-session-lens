@@ -1,5 +1,6 @@
 // Author: Ethan
 import React, { useEffect, useState } from 'react';
+import { RollupView } from './rollup-view';
 import type { Preferences, WeeklyState } from '../shared';
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
 const dateText = (d: Date) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
@@ -64,7 +65,8 @@ export function WeeklyView({ prefs, recovery }: { prefs: Preferences; recovery: 
       </div>
       <p className="field-hint">{number.format(report.coverage.files)} files · {number.format(report.coverage.compressedFiles)} compressed · {number.format(report.coverage.sessions)} sessions · scanned {new Date(report.scannedAt).toLocaleString()}</p>
       {report.gaps.length > 0 && <details className="weekly-gaps" open><summary>Coverage gaps ({report.gaps.length})</summary><ul>{report.gaps.map((gap,i) => <li key={i}>{gap}</li>)}</ul></details>}
-      <p className="field-hint">Ranked by input + output. Expand for session contributions.</p>
+      <RollupView rollup={report.rollup} />
+      <p className="field-hint">Projects ranked by input + output. Expand for session contributions.</p>
       <ol className="weekly-projects">{report.projects.map(project => <li key={project.id}>
         <details><summary><span>{project.label}{report.projects.filter(p => p.label === project.label).length > 1 ? ` · ${project.id.slice(0, 8)}` : ''}</span><strong>{number.format(project.totals.input + project.totals.output)} tokens</strong></summary>
           <p className="field-hint">Input {number.format(project.totals.input)} · output {number.format(project.totals.output)} · cached input {number.format(project.totals.cached)}</p>
