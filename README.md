@@ -11,7 +11,7 @@ Requires Apple Silicon and a macOS version supported by Electron 45. Release 1.4
 
 ## Use
 
-Open **Weekly usage**, select a date range, and scan to rank projects by recorded input and output. Expand a project to inspect its sessions and parent or child contributions. See the [weekly usage guide](docs/weekly-usage.md).
+Open **Weekly usage**, select a date range, and scan to rank projects by recorded input and output. Expand a project to inspect its sessions and parent or child contributions. See the [weekly usage guide](docs/weekly-usage.md). The same scan breaks usage down by model and by day, and the session list can be filtered by text, model and date. See [filters and rollups](docs/search-and-rollup.md).
 
 Optional token-based usage alerts can notify you when the selected session's last-request context estimate or a project's weekly tokens pass a limit you set. They are off by default and never claim to show plan allowance. See [usage alerts](docs/usage-alerts.md).
 

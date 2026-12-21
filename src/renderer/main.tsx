@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { WeeklyView } from './weekly-view';
+import { filterSessions, sessionModels } from '../session-filter';
 import { createRoot } from 'react-dom/client';
 import type { AlertItem, AlertLimits, CheckpointView, Preferences, Provenance, Session, Snapshot } from '../shared';
 
@@ -128,6 +129,9 @@ function App() {
   const [loadError, setLoadError] = useState(false);
   const [actionError, setActionError] = useState(false);
   const [query, setQuery] = useState('');
+  const [modelFilter, setModelFilter] = useState('');
+  const [activeFrom, setActiveFrom] = useState('');
+  const [activeThrough, setActiveThrough] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [weeklyOpen, setWeeklyOpen] = useState(false);
   const [directoriesText, setDirectoriesText] = useState('');
@@ -194,7 +198,14 @@ function App() {
     const recentIds = prefs?.recentIds ?? [];
     return recentIds.map(id => sessions.find(session => session.id === id)).filter((s): s is Session => !!s);
   }, [prefs?.recentIds, sessions]);
-  const filtered = sorted.filter(session => `${localName(session) ?? ''} ${session.id} ${session.model ?? ''} ${prefs?.showProjectLabels ? session.projectLabel ?? '' : ''}`.toLowerCase().includes(query.trim().toLowerCase()));
+  const models = useMemo(() => sessionModels(sessions), [sessions]);
+  // Prefixes keep a model literally named "unknown" separate from an unavailable one.
+  const modelValue = (model: string | null) => model === null ? 'unknown:' : `model:${model}`;
+  const datesReversed = !!activeFrom && !!activeThrough && activeFrom > activeThrough;
+  const filterCount = [modelFilter, activeFrom, activeThrough].filter(Boolean).length;
+  const filtered = datesReversed ? [] : filterSessions(sorted, { search: query, from: activeFrom, to: activeThrough,
+    model: modelFilter === '' ? undefined : modelFilter === 'unknown:' ? null : modelFilter.slice('model:'.length) },
+    session => [localName(session), prefs?.showProjectLabels ? session.projectLabel : undefined]);
   const children = selected ? sessions.filter(session => session.parentId === selected.id) : [];
   const showChildren = !!selected;
 
@@ -304,7 +315,20 @@ function App() {
         <input aria-label="Search sessions" type="search" placeholder={prefs?.showProjectLabels ? 'Search name, folder, ID, or model' : 'Search name, session ID, or model'} value={query} onChange={event => setQuery(event.target.value)} />
         <kbd>⌘ K</kbd>
       </label>
-      {recent.length > 0 && !query && <div className="recent-row" aria-label="Recent sessions">
+      {sessions.length > 0 && <details className="session-filters"><summary>Filters{filterCount ? ` · ${filterCount} on` : ''}</summary>
+        <div className="session-filter-fields">
+          <label className="field">Latest model<select aria-label="Filter by model" value={modelFilter} onChange={event => setModelFilter(event.target.value)}>
+            <option value="">Any model</option>
+            {modelFilter && !models.some(model => modelValue(model) === modelFilter) && <option value={modelFilter}>{modelFilter === 'unknown:' ? 'Unknown model' : modelFilter.slice('model:'.length)}</option>}
+            {models.map(model => <option key={modelValue(model)} value={modelValue(model)}>{model ?? 'Unknown model'}</option>)}
+          </select></label>
+          <label className="field">Last active from<input type="date" aria-label="Last active from" value={activeFrom} aria-invalid={datesReversed || undefined} onChange={event => setActiveFrom(event.target.value)} /></label>
+          <label className="field">Last active through<input type="date" aria-label="Last active through" value={activeThrough} aria-invalid={datesReversed || undefined} onChange={event => setActiveThrough(event.target.value)} /></label>
+        </div>
+      </details>}
+      {(filterCount > 0 || query.trim()) && sessions.length > 0 && <div className="filter-status"><span role="status">{datesReversed ? 'The first date is after the last date.' : `${filtered.length} of ${sessions.length} sessions`}</span>
+        <button type="button" className="text-button" onClick={() => { setQuery(''); setModelFilter(''); setActiveFrom(''); setActiveThrough(''); }}>Clear filters</button></div>}
+      {recent.length > 0 && !query && !filterCount && <div className="recent-row" aria-label="Recent sessions">
         <span className="section-label">RECENT</span>
         {recent.slice(0, 5).map(session => <button key={session.id} className={`recent-chip ${session.id === selected?.id ? 'selected' : ''}`} onClick={() => void mutate(() => window.lens.select(session.id))} type="button" title={session.id}>
           <span className="recent-dot" />{localName(session) ?? session.model ?? 'Unknown model'} <small>{session.id.slice(0, 8)}</small>
@@ -315,7 +339,7 @@ function App() {
           <span className="session-option-main"><span className="session-dot" /> <span className="session-option-model">{localName(session) ?? (prefs?.showProjectLabels ? session.projectLabel : undefined) ?? session.model ?? 'Unknown model'}</span></span>
           <span className="session-option-meta">{localName(session) ? `${session.model ?? 'Unknown model'} · ` : ''}{session.id.slice(0, 12)} · {formatTime(session.lastActivity)}</span>
         </button>)}
-        {filtered.length === 0 && <p className="list-empty">{sessions.length ? 'No sessions match that search.' : 'No sessions found yet.'}</p>}
+        {filtered.length === 0 && <p className="list-empty">{sessions.length ? filterCount ? 'No sessions match these filters.' : 'No sessions match that search.' : 'No sessions found yet.'}</p>}
       </div>
       </details>
     </section>}
