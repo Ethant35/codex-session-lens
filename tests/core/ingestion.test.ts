@@ -401,3 +401,22 @@ test('generated monotonic snapshots project identically after duplicate replay, 
     },
   ), { numRuns: 35, seed: 17261022, endOnFailure: true });
 });
+
+test('an idle scan commits nothing, and the next change is still saved or reported', async t => {
+  const f=await fixture(t),path=join(f.source,'idle.jsonl'),store=new Store(f.db);t.after(()=>store.close());
+  const commits=async()=>(await readFile(f.db)).readUInt32BE(24); // SQLite file change counter
+  await writeFile(path,[record('session_meta',{id:'idle',cwd:'/tmp/project-a'}),count('idle',10,1)].join('\n')+'\n');
+  const ingestor=new Ingestor(store,()=>true);await ingestor.scan([f.source]);
+  const before=await commits();
+  await ingestor.scan([f.source]);await ingestor.scan([f.source]);
+  assert.equal(await commits(),before);
+  const other=new DatabaseSync(f.db);t.after(()=>other.close());
+  other.prepare("UPDATE settings SET value='{bad' WHERE id='scanCoverageIncomplete'").run();
+  await ingestor.scan([f.source]);assert.equal(store.get('scanCoverageIncomplete'),false,'a damaged value is replaced');
+  await appendFile(path,count('idle',20,2)+'\n');
+  other.exec('BEGIN IMMEDIATE');
+  await assert.rejects(ingestor.scan([f.source]),/locked/i,'new data on a locked cache still fails visibly');
+  other.exec('ROLLBACK');
+  await ingestor.scan([f.source]);assert.equal(ingestor.sessions.get('idle')?.total?.input,20);
+  assert.equal(store.decorateSessions([ingestor.sessions.get('idle')!])[0].projectLabel,'project-a');
+});

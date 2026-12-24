@@ -186,7 +186,11 @@ export class Store {
   incompleteCoverage(): boolean { return this.coverageIncomplete; }
   stageCoverage(incomplete: boolean) {
     if (!this.scanOpen) throw new Error('No scan transaction is open');
-    this.set('scanCoverageIncomplete', incomplete); this.pendingCoverage = incomplete;
+    // The HUD scans every second. Rewriting an unchanged value would commit to disk each time.
+    // Compare the stored text, so a damaged value is replaced rather than parsed.
+    const saved = this.db.prepare('SELECT value FROM settings WHERE id=?').get('scanCoverageIncomplete') as {value:string} | undefined;
+    if (saved?.value !== JSON.stringify(incomplete)) this.set('scanCoverageIncomplete', incomplete);
+    this.pendingCoverage = incomplete;
   }
   saveCheckpoints(points: Checkpoint[]) {
     if (this.scanOpen) throw new Error('Cannot save a checkpoint during a scan');
@@ -265,6 +269,8 @@ export class Store {
       const setLabel=this.db.prepare('INSERT OR REPLACE INTO project_labels VALUES(?,?)');
       const clearLabel=this.db.prepare('DELETE FROM project_labels WHERE id=?');
       for(const row of labelRows){
+        // Skip rows the saved table already holds, so an idle scan writes nothing.
+        if((this.projectLabelCache.get(row.id)??null)===row.label)continue;
         if(row.label===null)clearLabel.run(row.id);else setLabel.run(row.id,row.label);
         labelChanges.set(row.id,row.label);
       }
