@@ -6,7 +6,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { Session, Usage, Provenance } from '../shared';
 import { Store, type ArchiveIssue } from './store';
 import type {Observation} from './projection';
-import { LineSplitter, readRange } from './lines';
+import { LineSplitter, eventFilter, readRange } from './lines';
 import { decodeCompressed, isCompressed, sourcePattern, type Decoded } from './decompress';
 
 type Cursor = { offset: number; inode: number; modified: number; tailPending:boolean; line: number; id: string | null; forkedFromId:string|null; subagentHistoryStartOrdinal:number|null; identityConflict:boolean; dropping: boolean; anchor: Buffer; archive?: string; archiveLabels?: {id:string;label:string|null}[] };
@@ -19,14 +19,7 @@ const MAX_LABEL_HEADER = 1024 * 1024;
 const SCAN_BATCH_SIZE=128;
 // Archive lines without one of these event names cannot produce an observation, so they skip decoding and JSON parsing.
 const eventNames=['session_meta','turn_context','token_count','token_usage_record','compacted','context_compacted','task_started','task_complete','turn_aborted'];
-const eventPattern=new RegExp(`"(?:${eventNames.join('|')})"`);
-// Search small latin1 windows, so a long line never becomes one large string. The overlap covers a name split across windows.
-const WINDOW=64*1024,OVERLAP=32;
-function relevant(line:Buffer){
-  for(let start=0;start<line.length;start+=WINDOW-OVERLAP)
-    if(eventPattern.test(line.toString('latin1',start,Math.min(line.length,start+WINDOW))))return true;
-  return false;
-}
+const relevant=eventFilter(eventNames);
 const yieldToEventLoop=()=>new Promise<void>(resolve=>setImmediate(resolve));
 class ScanWriteError extends Error { constructor(readonly cause:unknown){super('Scan write failed');} }
 

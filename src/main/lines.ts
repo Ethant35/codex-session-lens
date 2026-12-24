@@ -55,3 +55,15 @@ export async function* readRange(file: FileHandle, start: number, end: number): 
     yield buffer.subarray(0, bytesRead);
   }
 }
+
+// Search small latin1 windows, so a long line never becomes one large string. The overlap covers a name split across windows.
+const WINDOW = 64 * 1024, OVERLAP = 32;
+/** Test raw line bytes for any of these quoted event names (at most 30 characters each), without decoding or parsing the line. */
+export function eventFilter(names: string[]): (line: Buffer) => boolean {
+  const pattern = new RegExp(`"(?:${names.join('|')})"`);
+  return line => {
+    for (let start = 0; start < line.length; start += WINDOW - OVERLAP)
+      if (pattern.test(line.toString('latin1', start, Math.min(line.length, start + WINDOW)))) return true;
+    return false;
+  };
+}
