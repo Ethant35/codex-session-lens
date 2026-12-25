@@ -4,13 +4,15 @@ import { open, readdir } from 'node:fs/promises';
 import { join, basename, isAbsolute } from 'node:path';
 import { createHash } from 'node:crypto';
 import { decodeCompressed, sourcePattern, type Decoded } from './decompress';
-import { StringDecoder } from 'node:string_decoder';
+import { LineSplitter, eventFilter, type Line } from './lines';
 import type { Usage } from '../shared';
 import { RollupBuilder } from '../rollup';
 import type { WeeklyOptions, WeeklyReport, WeeklySession } from '../weekly-types';
 
 type Event = { time: string; total: Usage | null; latest: Usage | null; key: string; response: string | null; kind: string; ordinal: number | null; model: string | null };
 type Run = { id: string; parent: string | null; project: string | null; label: string; events: Map<string, Event>; gaps: Set<string> };
+const MAX_LINE=8*1024*1024;
+const relevant=eventFilter(['session_meta','token_count','token_usage_record','turn_context']);
 const zero = (): Usage => ({input:0,output:0,cached:0});
 const add = (a:Usage,b:Usage) => { if(!['input','output','cached'].every(k=>Number.isSafeInteger(a[k as keyof Usage]+b[k as keyof Usage])))throw new Error('Usage totals exceed the safe integer range.');a.input+=b.input;a.output+=b.output;a.cached+=b.cached; };
 const validId=(v:unknown):v is string=>typeof v==='string'&&/^[a-zA-Z0-9_-]{1,128}$/.test(v);
@@ -50,11 +52,8 @@ export async function scanWeekly(roots:string[],startDate:string,endDate:string,
       if(compressed){decoded=decodeCompressed(file,path);stream=decoded.stream;}
       else stream=file.createReadStream({autoClose:false,highWaterMark:65536});
       options.signal?.addEventListener('abort',stop,{once:true});
-      const decoder=new StringDecoder('utf8');let parts:string[]=[];let lineBytes=0;let dropping=false;
+      const lines=new LineSplitter(MAX_LINE);
       function consume(line:string){
-        if(!line.trim())return;
-        // Parse only metadata and usage records; prompt text is never retained.
-        if(!line.includes('"session_meta"')&&!line.includes('"token_count"')&&!line.includes('"token_usage_record"')&&!line.includes('"turn_context"'))return;
         let row:any;try{row=JSON.parse(line);}catch{coverage.skippedRecords++;gaps.add('Malformed telemetry records were skipped.');return;}
         const p=row?.payload;if(!p||typeof p!=='object'||conflict)return;
         const ordinal=integer(row.ordinal)?row.ordinal:null;
@@ -84,9 +83,13 @@ export async function scanWeekly(roots:string[],startDate:string,endDate:string,
         if(eventCount>=1000000){gaps.add('Observation limit reached; totals are incomplete.');coverage.skippedRecords++;return;}
         eventCount++;run.events.set(key,{time,total,latest,key,response:typeof p.response_id==='string'?p.response_id:null,kind,ordinal,model:eventModel});
       }
-      function frame(text:string,final=false){let offset=0;for(;;){const newline=text.indexOf('\n',offset);const piece=newline<0?text.slice(offset):text.slice(offset,newline);if(!dropping){lineBytes+=Buffer.byteLength(piece);if(lineBytes>8*1024*1024){parts=[];dropping=true;}else parts.push(piece);}if(newline<0){if(final&&(lineBytes||dropping)){if(!dropping)consume(parts.join(''));else{coverage.skippedRecords++;gaps.add('Oversized telemetry records were skipped.');}}break;}if(!dropping)consume(parts.join(''));else{coverage.skippedRecords++;gaps.add('Oversized telemetry records were skipped.');}parts=[];lineBytes=0;dropping=false;offset=newline+1;}}
-      for await(const chunk of stream){abort();frame(decoder.write(chunk));await new Promise<void>(r=>setImmediate(r));}
-      frame(decoder.end(),true);
+      // Decode and parse only metadata and usage records; prompt text is never parsed or retained.
+      const take=(bytes:Line)=>{
+        if(bytes===null){coverage.skippedRecords++;gaps.add('Oversized telemetry records were skipped.');}
+        else if(relevant(bytes))consume(bytes.toString('utf8'));
+      };
+      for await(const chunk of stream){abort();for(const bytes of lines.push(chunk))take(bytes);await new Promise<void>(r=>setImmediate(r));}
+      const last=lines.finish();if(last!==undefined)take(last);
       if(decoded)await decoded.done;
       if(!id)gaps.add('A source has no valid session header; no usage was attributed.');
     }catch{abort();gaps.add(compressed?'A compressed source could not be decoded completely. Install zstd for Node versions without native support.':'A telemetry source could not be read completely.');}
