@@ -118,7 +118,12 @@ test('a restart skips committed archives, labels still resolve, and Clear teleme
 test('a cancelled archive read is not recorded as ingested', async t => {
   const f = await fixture(t); const plain = join(f.root, 's.jsonl'), archive = join(f.source, 's.jsonl.zst');
   await writeFile(plain, rollout('arch-stop', Array.from({ length: 3000 }, (_, i) => count('arch-stop', 100 + i, 3)))); compress(plain, archive);
-  const ingestor = new Ingestor(f.store); const running = ingestor.scan([f.source]); ingestor.stop(); await running.catch(() => undefined);
+  const ingestor = new Ingestor(f.store);
+  // Stop inside the first saved batch. An earlier stop ends the scan before it opens the archive.
+  const stage = f.store.stageScan.bind(f.store); let batches = 0;
+  f.store.stageScan = rows => { batches++; ingestor.stop(); stage(rows); };
+  await ingestor.scan([f.source]).catch(() => undefined);
+  assert.equal(batches, 1, 'the scan was cancelled while it read the archive');
   assert.equal(f.store.archive(archive), null);
 });
 
